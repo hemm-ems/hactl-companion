@@ -28,7 +28,9 @@ from ruamel.yaml import YAML
 
 from companion.backups import BACKUP_DIRNAME
 from companion.openapi import ENDPOINT_META
+from companion.refsources import ESPHOME_DIR, SEARCH_ONLY_SOURCES
 from companion.server import AUTH_EXEMPT_PATHS
+from tests.refsources_fixture import seed_all as seed_ref_sources
 
 _TEXT = "text/plain"
 
@@ -211,6 +213,11 @@ FILE_WRITES: dict[tuple[str, str], dict[str, Any]] = {
         "seed": _seed_ref_target,
         "apply": {"json": {"old": "sensor.gone", "new": "sensor.new", "dry_run": False}},
         "no_wiring_reason": "rewrites files already reachable from configuration.yaml; creates no file",
+        # C-19: the same rewrite, applied, with every search source named.
+        "widened": {
+            "url": "/v1/ref/replace",
+            "json": {"old": "sensor.gone", "new": "sensor.new", "dry_run": False, "sources": "config,esphome,entries"},
+        },
     },
 }
 
@@ -591,3 +598,125 @@ async def test_wiring_probe_agrees_with_the_create_it_predicts(
             )
         else:
             assert verdict["file"], f"{method} {path} [{layout}]: wired verdict names no file"
+
+
+# ---------------------------------------------------------------------------
+# C-19: a search widened past the config graph never widens the write
+# ---------------------------------------------------------------------------
+
+
+def _declared_sources() -> dict[tuple[str, str], tuple[str, object]]:
+    """Every route declaring ``sources``: where (``query`` or ``body``) and its spec default."""
+    found: dict[tuple[str, str], tuple[str, object]] = {}
+    for (method, path), meta in ENDPOINT_META.items():
+        for param in meta.get("parameters", []):  # type: ignore[union-attr]
+            if param["name"] == "sources":
+                found[(method, path)] = ("query", param["schema"].get("default"))
+        body = meta.get("requestBody")
+        if isinstance(body, dict):
+            for content in body.get("content", {}).values():
+                props = content.get("schema", {}).get("properties", {})
+                if "sources" in props:
+                    found[(method, path)] = ("body", props["sources"].get("default"))
+    return found
+
+
+SOURCES_ROUTES = _declared_sources()
+#: A request to each declaring read route that reaches its search.
+_SOURCES_READ_PROBES: dict[tuple[str, str], str] = {
+    ("GET", "/v1/ref/grep"): "/v1/ref/grep?term=sensor.gone",
+    ("GET", "/v1/ref/scan"): "/v1/ref/scan?target=sensor.gone",
+}
+
+
+def test_every_sources_route_is_swept() -> None:
+    """Canary: a route that learns ``sources`` joins the sweeps below, or the suite says so."""
+    assert SOURCES_ROUTES, "no route declares `sources` — did the spec change shape?"
+    writers = {key for key in SOURCES_ROUTES if key in FILE_WRITES}
+    readers = SOURCES_ROUTES.keys() - writers
+    assert readers == _SOURCES_READ_PROBES.keys(), (
+        f"read routes declaring `sources` {sorted(readers)} != probed {sorted(_SOURCES_READ_PROBES)}"
+    )
+    unprobed = sorted(key for key in writers if "widened" not in FILE_WRITES[key])
+    assert not unprobed, f"file writers declaring `sources` need a 'widened' probe (C-19): {unprobed}"
+    for key, (_where, default) in SOURCES_ROUTES.items():
+        assert default == "config", f"{key}: `sources` must default to config, the pre-#199 search; got {default!r}"
+
+
+def _sources_request(
+    key: tuple[str, str], value: str | None, auth_headers: dict[str, str]
+) -> tuple[str, dict[str, Any]]:
+    where, _default = SOURCES_ROUTES[key]
+    if key in FILE_WRITES:
+        widened = FILE_WRITES[key]["widened"]
+        body = {k: v for k, v in widened["json"].items() if k != "sources"} | {"dry_run": True}
+        if value is not None:
+            body["sources"] = value
+        return widened["url"], {"headers": auth_headers, "json": body}
+    url = _SOURCES_READ_PROBES[key]
+    if value is not None:
+        url += f"&sources={value}"
+    assert where == "query"
+    return url, {"headers": auth_headers}
+
+
+@pytest.mark.parametrize(("method", "path"), _params(SOURCES_ROUTES.keys()))
+async def test_omitted_sources_answers_as_before_the_parameter(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path, method: str, path: str
+) -> None:
+    """With hits seeded in every source, omitting ``sources`` sees none of the new ones and names none of the fields.
+
+    hactl's policy verdicts are computed from the default answer (decided
+    2026-11-26), so the default may never move.
+    """
+    seed_ref_sources(config_dir)
+    url, kwargs = _sources_request((method, path), None, auth_headers)
+
+    resp = await client.request(method, url, **kwargs)
+    assert resp.status == 200, await resp.text()
+    body = await resp.json()
+
+    assert "searched" not in body and "unwritable" not in body, body
+    rows = body.get("hits", body.get("changes", []))
+    assert rows, f"{method} {path}: the probe found nothing, so this case proves nothing"
+    for row in rows:
+        assert row["location"] == "configuration.yaml" and "source" not in row, row
+
+
+@pytest.mark.parametrize("value", ["", "config,", "esphom", "config,dashboards"])
+@pytest.mark.parametrize(("method", "path"), _params(SOURCES_ROUTES.keys()))
+async def test_an_unknown_source_is_refused(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path, method: str, path: str, value: str
+) -> None:
+    """Never a quiet config-only answer to a source the caller believes was searched."""
+    url, kwargs = _sources_request((method, path), value, auth_headers)
+    resp = await client.request(method, url, **kwargs)
+    assert resp.status == 400, f"{method} {path} sources={value!r}: {resp.status} {await resp.text()}"
+
+
+def _search_only_files(root: Path) -> dict[str, bytes]:
+    snap = _snapshot(root)
+    return {k: v for k, v in snap.items() if k.startswith((f"{ESPHOME_DIR}/", ".storage/"))}
+
+
+@pytest.mark.parametrize(("method", "path"), _params(k for k in SOURCES_ROUTES if k in FILE_WRITES))
+async def test_a_widened_write_writes_only_config_and_reports_the_rest(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path, method: str, path: str
+) -> None:
+    """C-19: applied with every source, the write changes config files only; the other hits come back unwritable."""
+    seed_ref_sources(config_dir)
+    probe = FILE_WRITES[(method, path)]["widened"]
+    before = _search_only_files(config_dir)
+    assert before, "the seed holds no esphome/ or .storage/ files, so this case proves nothing"
+    config_before = (config_dir / "configuration.yaml").read_bytes()
+
+    resp = await client.request(method, probe["url"], headers=auth_headers, json=probe["json"])
+    assert resp.status == 200, await resp.text()
+    body = await resp.json()
+
+    assert _search_only_files(config_dir) == before, f"{method} {path}: a search-only source was written"
+    assert (config_dir / "configuration.yaml").read_bytes() != config_before, "the config half did not apply"
+    reported = {row["source"] for row in body.get("unwritable", [])}
+    assert reported == set(SEARCH_ONLY_SOURCES), (
+        f"{method} {path}: every search-only source held a hit; unwritable named {sorted(reported)}"
+    )

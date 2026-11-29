@@ -49,11 +49,20 @@ per character. The companion serves every route from one event loop, so that
 would stall all of it. Patterns are therefore evaluated in a child interpreter
 with a deadline (:data:`REGEX_DEADLINE_S`) and killed when they overrun; the
 literal path is linear and needs none of this.
+
+``sources`` (hactl #199) adds ESPHome node configs and config-entry options to
+the candidates, opt-in per request (:mod:`companion.refsources`). Over entries
+this route reads the helper domains only (:data:`~companion.refsources.GREP_ENTRY_DOMAINS`):
+it returns the matching string itself and accepts a regex, so over every
+entry ``regex=true&term=.`` would hand back each option value on the instance,
+and some integrations keep an API key there. ``ref scan`` reads every entry,
+because a hit there reports only the caller's own target back.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import json
 import re
@@ -65,6 +74,17 @@ from pathlib import Path
 from typing import Any
 
 from companion.refscan import SkipLog, iter_config_trees, render_path
+from companion.refsources import (
+    DEFAULT_SOURCES,
+    GREP_ENTRY_DOMAINS,
+    SOURCE_CONFIG,
+    SOURCE_ENTRIES,
+    SOURCE_ESPHOME,
+    SearchedLog,
+    config_counter,
+    iter_entry_options,
+    iter_esphome_trees,
+)
 
 #: Most hit rows one response carries (oracle resolution 1).
 HIT_CAP = 1000
@@ -117,12 +137,23 @@ class GrepRequestError(ValueError):
 
 
 @dataclass(frozen=True)
+class EntryRef:
+    """Which config entry a hit is in (``entries`` source only)."""
+
+    entry_id: str
+    domain: str
+    title: str
+
+
+@dataclass(frozen=True)
 class GrepHit:
-    location: str  # config-relative file, e.g. "automations.yaml"
+    location: str  # config-relative file, e.g. "automations.yaml"; "config_entry:<id>" for an entry
     path: str  # rendered path within that file; for a key hit it ends at the key
     key: str  # last mapping key on the path ("" when only list indices lead here)
     kind: str  # KIND_KEY or KIND_VALUE
     matched_value: str  # the whole string that matched — the leaf, or the key
+    source: str = SOURCE_CONFIG
+    entry: EntryRef | None = None
 
 
 @dataclass(frozen=True)
@@ -130,6 +161,7 @@ class SourceCount:
     location: str
     key_hits: int
     value_hits: int
+    source: str = SOURCE_CONFIG
 
 
 @dataclass(frozen=True)
@@ -150,6 +182,8 @@ class _Candidate:
     key: str
     kind: str
     text: str
+    source: str = SOURCE_CONFIG
+    entry: EntryRef | None = None
 
 
 def validate_term(term: str, *, regex: bool, case_sensitive: bool) -> re.Pattern[str] | None:
@@ -218,13 +252,38 @@ def collect_candidates(
     entry_file: str = "configuration.yaml",
     *,
     skipped: SkipLog | None = None,
+    sources: tuple[str, ...] = DEFAULT_SOURCES,
+    searched: SearchedLog | None = None,
 ) -> list[_Candidate]:
-    """Walk the whole config graph (no prefilter — see the module docstring)."""
-    return [
-        candidate
-        for location, _abs_path, data in iter_config_trees(base, entry_file, skipped=skipped)
-        for candidate in _candidates(data, location, (), "")
-    ]
+    """Walk every selected source whole (no prefilter — see the module docstring).
+
+    ``entries`` is narrower here than in ``ref scan``: only the options of
+    :data:`companion.refsources.GREP_ENTRY_DOMAINS`, because this route sends the
+    matching string back and accepts a regex.
+    """
+    found: list[_Candidate] = []
+    if SOURCE_CONFIG in sources:
+        row = config_counter(base, searched, entry_file) if searched is not None else None
+
+        def count(_location: str) -> None:
+            if row is not None:
+                row.count += 1
+
+        for location, _abs_path, data in iter_config_trees(base, entry_file, skipped=skipped, on_read=count):
+            found.extend(_candidates(data, location, (), ""))
+    if SOURCE_ESPHOME in sources:
+        for location, tree in iter_esphome_trees(base, skipped=skipped, searched=searched):
+            found.extend(dataclasses.replace(c, source=SOURCE_ESPHOME) for c in _candidates(tree, location, (), ""))
+    if SOURCE_ENTRIES in sources:
+        for entry in iter_entry_options(base, skipped=skipped, searched=searched, domains=GREP_ENTRY_DOMAINS):
+            ref = EntryRef(entry.entry_id, entry.domain, entry.title)
+            # Rooted at `options` without emitting `options` itself as a key hit:
+            # the word is this service's framing, not something the user wrote.
+            found.extend(
+                dataclasses.replace(c, source=SOURCE_ENTRIES, entry=ref)
+                for c in _candidates(entry.options, entry.location, ("options",), "options")
+            )
+    return found
 
 
 def literal_matches(candidates: list[_Candidate], term: str, *, case_sensitive: bool) -> list[_Candidate]:
@@ -287,21 +346,29 @@ async def regex_matches(candidates: list[_Candidate], pattern: re.Pattern[str]) 
     return [candidates[i] for i in indices]
 
 
-def _sort_key(candidate: _Candidate) -> tuple[str, str, str]:
+def _sort_key(candidate: _Candidate) -> tuple[str, str, str, str]:
     # The same (location, path) order ref scan sorts by; `key` before `value`
-    # when a key and its own string value both match at one path.
-    return (candidate.location, render_path(candidate.path), candidate.kind)
+    # when a key and its own string value both match at one path. `source` last:
+    # one file can only be reached through two sources if configuration.yaml
+    # includes a file under esphome/, and then both rows are true.
+    return (candidate.location, render_path(candidate.path), candidate.kind, candidate.source)
 
 
 def summarise(matches: list[_Candidate], *, cap: int = HIT_CAP) -> GrepResult:
     """Sort, count per file, then cap — counts first, so a truncated answer still says how much there was."""
     ordered = sorted(matches, key=_sort_key)
-    per_file: dict[str, list[int]] = {}
+    per_file: dict[tuple[str, str], list[int]] = {}
     for candidate in ordered:
-        counts = per_file.setdefault(candidate.location, [0, 0])
+        counts = per_file.setdefault((candidate.location, candidate.source), [0, 0])
         counts[0 if candidate.kind == KIND_KEY else 1] += 1
-    hits = [GrepHit(c.location, render_path(c.path), c.key, c.kind, c.text) for c in ordered[:cap]]
-    sources = [SourceCount(location, keys, values) for location, (keys, values) in sorted(per_file.items())]
+    hits = [
+        GrepHit(c.location, render_path(c.path), c.key, c.kind, c.text, source=c.source, entry=c.entry)
+        for c in ordered[:cap]
+    ]
+    sources = [
+        SourceCount(location, keys, values, source=source)
+        for (location, source), (keys, values) in sorted(per_file.items())
+    ]
     return GrepResult(hits=hits, total=len(ordered), sources=sources)
 
 
@@ -314,6 +381,8 @@ async def grep_config(
     entry_file: str = "configuration.yaml",
     skipped: SkipLog | None = None,
     cap: int = HIT_CAP,
+    sources: tuple[str, ...] = DEFAULT_SOURCES,
+    searched: SearchedLog | None = None,
 ) -> GrepResult:
     """Every key and string leaf in the config graph containing ``term`` (or matching it, with ``regex``).
 
@@ -323,7 +392,7 @@ async def grep_config(
     config means "not found in what was read".
     """
     pattern = validate_term(term, regex=regex, case_sensitive=case_sensitive)
-    candidates = collect_candidates(base, entry_file, skipped=skipped)
+    candidates = collect_candidates(base, entry_file, skipped=skipped, sources=sources, searched=searched)
     if pattern is None:
         matches = literal_matches(candidates, term, case_sensitive=case_sensitive)
     else:
