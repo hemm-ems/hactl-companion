@@ -2151,6 +2151,176 @@ class TestConfigTrash:
             _write_config_file(companion_url, auth_headers, "configuration.yaml", original)
             _drop("hactl_tr_pkgs", "hactl_tr_num")
 
+    def test_trash_empty_after_an_rm(self, companion_url: str, auth_headers: dict[str, str], _ha_ready: None) -> None:
+        """An rm, back-dated, then emptied: only that batch goes, and only after an explicit dry_run false.
+
+        Other tests leave batches in this rig's trash; the probe's manifest is
+        back-dated to 2001 so a threshold of 20 years selects it alone.
+        """
+        _seed_files({"hactl_te_tree/notes.txt": "notes\n", "hactl_te_tree/sub/link_target.txt": "t\n"})
+        _in_companion("import os\nos.symlink('/config/configuration.yaml', '/config/hactl_te_tree/to_conf')\n")
+        threshold = 20 * 365 * 86400
+        conf_before = _read_config_file(companion_url, auth_headers, "configuration.yaml")
+        try:
+            r = _rm(companion_url, auth_headers, "hactl_te_tree", apply=True)
+            assert r.status_code == 200, r.text
+            moved = r.json()
+            _in_companion(
+                "import json\n"
+                f"p = '/config/{moved['trash']}.manifest.json'\n"
+                "m = json.load(open(p))\nm['created'] = '2001-01-01T00:00:00+00:00'\njson.dump(m, open(p, 'w'))\n"
+            )
+            empty = f"{companion_url}/v1/config/trash/empty"
+            dry = requests.post(empty, json={"older_than_seconds": threshold}, headers=auth_headers, timeout=60)
+            assert dry.status_code == 200, dry.text
+            assert [row["trash_id"] for row in dry.json()["batches"]] == [moved["trash_id"]], dry.text
+            assert dry.json()["batches"][0]["files"] == 3, dry.text
+            assert len(_listed(companion_url, auth_headers, moved["trash_id"])) == 1
+
+            r = requests.post(
+                empty, json={"older_than_seconds": threshold, "dry_run": False}, headers=auth_headers, timeout=60
+            )
+            assert r.status_code == 200, r.text
+            assert r.json()["status"] == "emptied", r.text
+            assert _listed(companion_url, auth_headers, moved["trash_id"]) == []
+            gone = _in_companion(
+                f"import os\nprint(os.path.lexists('/config/{moved['trash']}'),"
+                f" os.path.lexists('/config/{moved['trash']}.manifest.json'))\n"
+            )
+            assert gone.split() == ["False", "False"], gone
+            assert _read_config_file(companion_url, auth_headers, "configuration.yaml") == conf_before
+        finally:
+            _drop("hactl_te_tree")
+
+
+def _block_rm(
+    companion_url: str, auth_headers: dict[str, str], path: str, key: str, *, apply: bool
+) -> requests.Response:
+    params = {"path": path, "key": key}
+    if apply:
+        params["dry_run"] = "false"
+    return requests.delete(f"{companion_url}/v1/config/block", params=params, headers=auth_headers, timeout=90)
+
+
+def _ha_lines(ha_url: str, ha_token: str, needle: str) -> list[str]:
+    """Every check_config error or warning line naming ``needle``."""
+    answer = _ha_check_config(ha_url, ha_token)
+    text = f"{answer.get('errors') or ''}\n{answer.get('warnings') or ''}"
+    return [line for line in text.splitlines() if needle in line]
+
+
+class TestConfigBlockRm:
+    """``DELETE /v1/config/block`` (D-11) against real HA: the cut file loads, a breaking cut is restored."""
+
+    def test_block_rm_of_a_shell_command_child_keeps_the_config_valid(
+        self, companion_url: str, auth_headers: dict[str, str], ha_url: str, ha_token: str, _ha_ready: None
+    ) -> None:
+        original = _read_config_file(companion_url, auth_headers, "configuration.yaml")
+        assert original is not None
+        assert "\nshell_command" not in "\n" + original, "the rig config already has a shell_command: block"
+        tail = (
+            "\nshell_command:\n"
+            "  # superseded by the add-on\n"
+            "  hactl_brm_old: echo old\n"
+            "  hactl_brm_keep: echo keep   # stays\n"
+        )
+        wired = original.rstrip("\n") + "\n" + tail
+        try:
+            r = _write_config_file(companion_url, auth_headers, "configuration.yaml", wired)
+            assert r.status_code == 200, f"HA rejected the probe shell_command: {r.text}"
+
+            dry = _block_rm(
+                companion_url, auth_headers, "configuration.yaml", "shell_command.hactl_brm_old", apply=False
+            )
+            assert dry.status_code == 200, dry.text
+            body = dry.json()
+            assert (body["status"], body["loaded"], body["domain"], body["comments"]) == (
+                "dry_run",
+                True,
+                "shell_command",
+                1,
+            ), body
+            assert body["removed"] == "  # superseded by the add-on\n  hactl_brm_old: echo old\n", body
+            assert _read_config_file(companion_url, auth_headers, "configuration.yaml") == wired
+
+            r = _block_rm(companion_url, auth_headers, "configuration.yaml", "shell_command.hactl_brm_old", apply=True)
+            assert r.status_code == 200, r.text
+            assert r.json()["validated"] is True, r.text
+            left = _read_config_file(companion_url, auth_headers, "configuration.yaml")
+            assert left == wired.replace("  # superseded by the add-on\n  hactl_brm_old: echo old\n", ""), left
+            assert _ha_check_config(ha_url, ha_token)["result"] == "valid"
+            assert _ha_lines(ha_url, ha_token, "shell_command") == []
+        finally:
+            _write_config_file(companion_url, auth_headers, "configuration.yaml", original)
+
+    def test_block_rm_of_a_nested_sensor_list_item(
+        self, companion_url: str, auth_headers: dict[str, str], ha_url: str, ha_token: str, _ha_ready: None
+    ) -> None:
+        original = _read_config_file(companion_url, auth_headers, "configuration.yaml")
+        assert original is not None
+        tail = "\nsensor hactl_brm:\n  - platform: time_date\n    display_options:\n      - date\n      - time\n"
+        wired = original.rstrip("\n") + "\n" + tail
+        try:
+            r = _write_config_file(companion_url, auth_headers, "configuration.yaml", wired)
+            assert r.status_code == 200, f"HA rejected the probe sensor: {r.text}"
+            r = _block_rm(
+                companion_url, auth_headers, "configuration.yaml", "sensor hactl_brm[0].display_options[1]", apply=True
+            )
+            assert r.status_code == 200, r.text
+            body = r.json()
+            assert (body["domain"], body["removed"], body["validated"]) == ("sensor", "      - time\n", True), body
+            left = _read_config_file(companion_url, auth_headers, "configuration.yaml")
+            assert left == wired.replace("      - time\n", ""), left
+            assert _ha_check_config(ha_url, ha_token)["result"] == "valid"
+        finally:
+            _write_config_file(companion_url, auth_headers, "configuration.yaml", original)
+
+    def test_block_rm_of_a_key_in_a_package_under_include_dir_named(
+        self, companion_url: str, auth_headers: dict[str, str], ha_url: str, ha_token: str, _ha_ready: None
+    ) -> None:
+        original = _read_config_file(companion_url, auth_headers, "configuration.yaml")
+        assert original is not None
+        assert "\nhomeassistant:" not in "\n" + original, "the rig config already has a homeassistant: block"
+        package = "shell_command:\n  hactl_brm_pkg_old: echo old\n  hactl_brm_pkg_keep: echo keep\n"
+        _seed_files({"hactl_brm_pkgs/tools.yaml": package})
+        wired = original.rstrip("\n") + "\nhomeassistant:\n  packages: !include_dir_named hactl_brm_pkgs\n"
+        try:
+            r = _write_config_file(companion_url, auth_headers, "configuration.yaml", wired)
+            assert r.status_code == 200, f"HA rejected the probe package: {r.text}"
+            r = _block_rm(
+                companion_url, auth_headers, "hactl_brm_pkgs/tools.yaml", "shell_command.hactl_brm_pkg_old", apply=True
+            )
+            assert r.status_code == 200, r.text
+            body = r.json()
+            assert (body["loaded"], body["domain"], body["validated"]) == (True, "shell_command", True), body
+            left = _read_config_file(companion_url, auth_headers, "hactl_brm_pkgs/tools.yaml")
+            assert left == "shell_command:\n  hactl_brm_pkg_keep: echo keep\n", left
+            assert _ha_check_config(ha_url, ha_token)["result"] == "valid"
+        finally:
+            _write_config_file(companion_url, auth_headers, "configuration.yaml", original)
+            _drop("hactl_brm_pkgs")
+
+    def test_a_breaking_block_rm_is_restored_byte_identical(
+        self, companion_url: str, auth_headers: dict[str, str], ha_url: str, ha_token: str, _ha_ready: None
+    ) -> None:
+        """A zone without its required ``latitude``: HA reports it, so the removal restores the backup."""
+        original = _read_config_file(companion_url, auth_headers, "configuration.yaml")
+        assert original is not None
+        assert "\nzone" not in "\n" + original, "the rig config already has a zone: block"
+        tail = "\nzone:\n  - name: Hactl BRM\n    latitude: 52.5\n    longitude: 13.4\n    radius: 100\n"
+        wired = original.rstrip("\n") + "\n" + tail
+        try:
+            r = _write_config_file(companion_url, auth_headers, "configuration.yaml", wired)
+            assert r.status_code == 200, f"HA rejected the probe zone: {r.text}"
+            assert _ha_lines(ha_url, ha_token, "zone") == [], "the probe zone is already reported"
+
+            r = _block_rm(companion_url, auth_headers, "configuration.yaml", "zone[0].latitude", apply=True)
+            assert r.status_code == 400, f"removing a required key was not refused: {r.text}"
+            assert "Config validation failed" in r.text and "Backup restored." in r.text, r.text
+            assert _read_config_file(companion_url, auth_headers, "configuration.yaml") == wired
+        finally:
+            _write_config_file(companion_url, auth_headers, "configuration.yaml", original)
+
 
 VALIDATE_INCLUDE = "hactl_validate_numbers.yaml"
 _NO_MAX_TAIL = "required key 'max' not provided"

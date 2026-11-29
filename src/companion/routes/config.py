@@ -15,7 +15,7 @@ from pathlib import Path
 from aiohttp import web
 from ruamel.yaml import YAML
 
-from companion import core_api, trash
+from companion import blockrm, core_api, trash
 from companion.backups import backup_dir, make_backup
 from companion.loadgraph import GraphUnreadableError, load_graph
 from companion.params import parse_bool_param
@@ -548,6 +548,122 @@ def _take_back_note(plan: trash.RestorePlan, created: list[Path]) -> str:
     return f"Moved back into the trash; nothing was restored ({plan.stored.trash_id} is unchanged)."
 
 
+def _plan_block(root: Path, target: Path, key: str) -> blockrm.BlockPlan:
+    """Every check a block removal makes, dry run and apply alike; the refusal as its HTTP answer."""
+    try:
+        return blockrm.plan(root, target, key)
+    except blockrm.BlockRefusedError as exc:
+        raise _refusal(trash.RefusedError(exc.reason, status=exc.status)) from exc
+    except GraphUnreadableError as exc:
+        raise web.HTTPConflict(text=exc.reason) from exc
+
+
+async def delete_config_block(request: web.Request) -> web.Response:
+    """DELETE /v1/config/block?path=...&key=...&dry_run=true|false — remove one YAML node, surgically (D-11)."""
+    base = request.app["config_base_path"]
+    root = Path(base).resolve()
+    rel_path = request.query.get("path", "")
+    key = request.query.get("key", "")
+    dry_run = parse_bool_param(request, "dry_run", default=True)
+    target = _resolve_config_path(base, rel_path)
+    if not key:
+        raise web.HTTPBadRequest(text="Missing key parameter")
+
+    # The include graph and the splice proof read the disk; off the event loop.
+    plan = await asyncio.to_thread(_plan_block, root, target, key)
+    answer: dict[str, object] = {
+        "path": plan.rel,
+        "key": plan.key,
+        "domain": plan.domain,
+        "loaded": plan.loaded,
+        "removed": plan.cut.text,
+        "lines": [plan.cut.first_line, plan.cut.last_line],
+        "comments": plan.cut.comments,
+        "orphaned": plan.orphaned,
+        "takes_effect": plan.takes_effect,
+    }
+    if dry_run:
+        return web.json_response({"status": "dry_run", **answer})
+
+    # As on PUT (C-6, D-9): before and after, every error and warning line compared. A file Home Assistant
+    # does not load is not validated: an already-broken config must not block unrelated cleanup.
+    before = await _report_before("Nothing was written.") if plan.loaded else None
+
+    # The plan was proven against the text it read; a file changed since is planned again by the caller.
+    if not await asyncio.to_thread(blockrm.unchanged, plan):
+        raise web.HTTPConflict(text=f"{plan.rel} changed since it was read; nothing was written. Ask again.")
+    backup_name = make_backup(target, base=base)
+    backup_path = backup_dir(target) / backup_name if backup_name is not None else None
+    if backup_path is None:
+        raise web.HTTPInternalServerError(text=f"{plan.rel} could not be backed up; nothing was written")
+    try:
+        await asyncio.to_thread(blockrm.write, plan)
+    except OSError as exc:
+        _rollback(target, backup_path, True)
+        raise web.HTTPInternalServerError(
+            text=f"{plan.rel} could not be written ({_os_reason(exc)}); the backup was restored"
+        ) from exc
+
+    def undo() -> str:
+        _rollback(target, backup_path, True)
+        return "Backup restored."
+
+    validated = await _validate_change(before, change=f"removing {plan.key} from {plan.rel}", undo=undo)
+    return web.json_response({"status": "removed", **answer, "validated": validated, "backup": backup_name})
+
+
+def _empty_threshold(body: object) -> tuple[int, bool]:
+    """``(older_than_seconds, dry_run)`` from the body, strictly typed; a 400 for anything else (D-12)."""
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="Request body must be a JSON object")
+    unknown = sorted(set(body) - {"older_than_seconds", "dry_run"})
+    if unknown:
+        raise web.HTTPBadRequest(text=f"Unknown field(s): {', '.join(map(str, unknown))}")
+    older = body.get("older_than_seconds")
+    if not isinstance(older, int) or isinstance(older, bool) or older < 0:
+        raise web.HTTPBadRequest(
+            text="'older_than_seconds' is required: a JSON integer >= 0 (0 empties everything in the trash)"
+        )
+    dry_run = body.get("dry_run", True)
+    if not isinstance(dry_run, bool):
+        raise web.HTTPBadRequest(text="'dry_run' must be a JSON boolean")
+    return older, dry_run
+
+
+async def post_config_trash_empty(request: web.Request) -> web.Response:
+    """POST /v1/config/trash/empty {older_than_seconds, dry_run} — delete old batches and records (D-12, C-18)."""
+    try:
+        body = await request.json()
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text="Request body must be valid JSON") from exc
+    older, dry_run = _empty_threshold(body)
+
+    root = Path(request.app["config_base_path"]).resolve()
+    try:
+        plan = await asyncio.to_thread(trash.plan_empty, root, older)
+    except trash.RefusedError as exc:
+        raise _refusal(exc) from exc
+    answer: dict[str, object] = {
+        "older_than_seconds": older,
+        "batches": [item.row for item in plan.batches],
+        "records": [item.row for item in plan.records],
+        "kept": plan.kept,
+        "files": plan.files,
+        "bytes": plan.bytes,
+    }
+    if dry_run:
+        return web.json_response({"status": "dry_run", **answer})
+    try:
+        await asyncio.to_thread(trash.empty, plan)
+    except trash.EmptyFailedError as exc:
+        gone = ", ".join(exc.done) if exc.done else "nothing"
+        raise web.HTTPInternalServerError(
+            text=f"Emptying the trash stopped at {exc.failed} ({exc.reason}); emptied before it: {gone}. "
+            f"{exc.failed} may be partly removed; the trash lists what is left"
+        ) from exc
+    return web.json_response({"status": "emptied", **answer})
+
+
 routes: list[RouteDef] = [
     RouteDef("GET", "/v1/config/files", get_config_files),
     RouteDef("GET", "/v1/config/file", get_config_file),
@@ -557,4 +673,6 @@ routes: list[RouteDef] = [
     RouteDef("GET", "/v1/config/tree", get_config_tree),
     RouteDef("GET", "/v1/config/trash", get_config_trash),
     RouteDef("POST", "/v1/config/trash/restore", post_config_trash_restore),
+    RouteDef("POST", "/v1/config/trash/empty", post_config_trash_empty),
+    RouteDef("DELETE", "/v1/config/block", delete_config_block),
 ]

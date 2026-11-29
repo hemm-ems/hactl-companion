@@ -145,6 +145,17 @@ def _seed_trashed_tree(config_dir: Path) -> None:
     trash.write_manifest(batch, root, kind="dir", loaded=False, validated=False)
 
 
+def _seed_block_target(config_dir: Path) -> None:
+    """A loaded configuration.yaml with a node to remove, beside a block a whole-file dump would re-indent."""
+    path = config_dir / "configuration.yaml"
+    path.write_text(
+        path.read_text(encoding="utf-8")
+        + "\nprobe_block:\n    name: Probe home\n    unit_system: metric\n"
+        + "shell_command:\n  # goes with it\n  probe_old: echo old\n  probe_keep: echo keep\n",
+        encoding="utf-8",
+    )
+
+
 FILE_WRITES: dict[tuple[str, str], dict[str, Any]] = {
     ("DELETE", "/v1/config/file"): {
         # C-18: the path moves whole into the trash, so C-5's backup IS the trash copy.
@@ -166,6 +177,27 @@ FILE_WRITES: dict[tuple[str, str], dict[str, Any]] = {
         "apply": {"json": {"trash_id": _RESTORE_ID, "dry_run": False}},
         "whole_file_reason": "moves a path whole out of the trash with one rename; rewrites no bytes of any file",
         "no_wiring_reason": "puts back a path that was there; a path HA would load is validated by C-6 instead",
+    },
+    ("POST", "/v1/config/trash/empty"): {
+        # C-18's one deliberate exception (D-12): the only route that deletes, and only inside the trash.
+        "empties_trash": _RESTORE_ID,
+        "url": "/v1/config/trash/empty",
+        "json": {"older_than_seconds": 0},
+        "gated": True,
+        "seed": _seed_trashed_tree,
+        "apply": {"json": {"older_than_seconds": 0, "dry_run": False}},
+        "whole_file_reason": "deletes whole trash batches and records; rewrites no bytes of any file",
+        "no_wiring_reason": "deletes only what is in the trash, which Home Assistant never loads",
+    },
+    ("DELETE", "/v1/config/block"): {
+        # D-11: one node cut out of a file that stays; C-14 bounds the bytes, C-5 keeps the old ones.
+        "surgical": "configuration.yaml",
+        "url": "/v1/config/block?path=configuration.yaml&key=shell_command.probe_old",
+        "gated": True,
+        "seed": _seed_block_target,
+        "apply": {"url": "/v1/config/block?path=configuration.yaml&key=shell_command.probe_old&dry_run=false"},
+        "no_wiring_reason": "removes a node; creates no definition (a loaded file is validated by C-6 instead)",
+        "check_config": True,
     },
     ("PUT", "/v1/config/file"): {
         "whole_file_reason": "the caller supplies the whole file; there is no single entry to scope a write to",
@@ -410,6 +442,16 @@ async def test_applied_write_backs_up_every_modified_file(
         assert put and all(name == restored or name.startswith(restored + "/") for name in put), put
         assert not changed and not removed, f"{method} {path}: a restore changed {sorted(changed | removed)}"
         assert {name: after.get(name) for name in put} == put, f"{method} {path}: restored bytes differ from the trash"
+        return
+    if emptied := probe.get("empties_trash"):
+        # The one write with no backup (D-12): deleting from the trash is what was asked, and a backup of the
+        # trash would be the trash. What it must not do is change anything outside it.
+        trash_prefix = f"{BACKUP_DIRNAME}/{trash.TRASH_DIRNAME}/"
+        assert not changed and not removed, f"{method} {path}: emptying the trash changed {sorted(changed | removed)}"
+        gone = {name for name in before if name not in after}
+        assert gone and all(name.startswith(trash_prefix + emptied) for name in gone), (
+            f"{method} {path}: the probe removed {sorted(gone)}, not the batch {emptied}"
+        )
         return
     assert changed or removed, (
         f"{method} {path}: apply request modified or removed no pre-existing file — probe no longer exercises a write"
@@ -940,7 +982,9 @@ async def test_an_applied_write_never_unlinks_what_it_did_not_create(
     either still exists or sits, byte-identical, in one trash batch. The call
     half: no unlink-family call touches a path outside ``.hactl_backups`` (C-5's
     rotation prunes its own old backups there), and inside the trash the only
-    removal is ``rmdir`` (which cannot take a non-empty directory).
+    removal is ``rmdir`` (which cannot take a non-empty directory) — except on
+    the one route that empties the trash (D-12, ``empties_trash``), whose every
+    removal must lie inside the trash and nowhere else.
     """
     probe = FILE_WRITES[(method, path)]
     if seed := probe.get("seed"):
@@ -961,11 +1005,21 @@ async def test_an_applied_write_never_unlinks_what_it_did_not_create(
         assert any(after.get(f"{batch}/{name}") == content for batch in _trash_batches(after)), (
             f"{method} {path}: {name} vanished without its bytes in the trash"
         )
+    emptied = probe.get("empties_trash")
     for name, target in calls:
-        if _in_trash(config_dir, target):
+        if emptied:
+            # D-12: the one route that deletes, and nowhere but the trash (not even a backup rotation).
+            assert _in_trash(config_dir, target), f"{method} {path}: {name}({target}) outside the trash"
+            assert name in {"unlink", "rmdir"}, f"{method} {path}: {name}({target}) is not an lstat-guided removal"
+        elif _in_trash(config_dir, target):
             assert name == "rmdir", f"{method} {path}: {name}({target}) removed something from the trash"
         else:
             assert BACKUP_DIRNAME in Path(target).parts, f"{method} {path}: {name}({target}) outside the backups"
+    if emptied:
+        batch = config_dir / BACKUP_DIRNAME / trash.TRASH_DIRNAME / emptied
+        assert calls, f"{method} {path}: the probe deleted nothing"
+        assert not os.path.lexists(batch), f"{method} {path}: the probe no longer empties {emptied}"
+        assert not os.path.lexists(str(batch) + trash.MANIFEST_SUFFIX), f"{method} {path}: the manifest was left"
 
     if restored := probe.get("restores_path"):
         batch = f"{BACKUP_DIRNAME}/{trash.TRASH_DIRNAME}/{_RESTORE_ID}"

@@ -500,3 +500,238 @@ def _plain(node: Any) -> Any:
         tag = node.tag.value if hasattr(node.tag, "value") else str(node.tag)
         return f"{tag} {node.value}"
     return node
+
+
+# ---------------------------------------------------------------------------
+# node removal (block-rm)
+# ---------------------------------------------------------------------------
+
+#: The phrase every unprovable removal answers with (D-11): there is no whole-file fallback to offer.
+REFORMAT_NEEDED = "reformatted would be needed"
+
+
+class SpliceRefusedError(Exception):
+    """The node cannot be cut out byte for byte; nothing is written. ``reason`` is the answer's text."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        # The answer reads this, never ``str(exc)``: a message this module wrote, not a traceback.
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class Cut:
+    """One node's own bytes, located and proven removable: the text that goes and the file without it."""
+
+    start: int  # offset of the first removed byte (a line start)
+    end: int  # offset just past the last removed byte (a line start, or EOF)
+    comments: int  # full-line comments directly above the node that go with it
+    first_line: int  # 1-based
+    last_line: int  # 1-based, inclusive
+    text: str  # source[start:end]
+    result: str  # source[:start] + source[end:]
+
+
+#: One step from a composed container to a child: ``(container node, child position)``. For a mapping
+#: the position is the index of the (key, value) pair, for a sequence the item index.
+Step = tuple[Any, int]
+
+
+def splice_out(source: str, chain: list[Step], data: Any, path: list[Any], yaml: YAML) -> Cut:
+    """``source`` with the node at the end of ``chain`` cut out, verified; :class:`SpliceRefusedError` if never.
+
+    ``chain`` walks the *composed* tree of ``source`` from its root to the node;
+    ``data`` is the same text *loaded*, and ``path`` the node's keys and indices
+    in it. This is the entry splice of :func:`_splice` generalized to any depth,
+    and stricter than it in one way: there is no whole-file dump to fall back to
+    (D-11). A cut that cannot be proven is refused, saying why.
+
+    The node owns its first line through its last content line (C-14's span:
+    trailing blank lines and comments belong to what follows), plus the
+    full-line comments directly above it with no blank line between. The proof
+    is the one :func:`_parses_back_to` gives every splice: the result must parse
+    to ``data`` with exactly that node gone. Every byte outside the span is the
+    old byte by construction, and the result is re-checked against that too.
+    """
+    parent, position = chain[-1]
+    if getattr(parent, "flow_style", None):
+        raise SpliceRefusedError(f"{REFORMAT_NEEDED}: its parent is written in flow style ({{...}} or [...])")
+    siblings = _children(parent)
+    if len(siblings) == 1:
+        if len(chain) == 1:
+            raise SpliceRefusedError(
+                "it is the only entry in the file, which would be left empty; remove the file instead "
+                "(DELETE /v1/config/file)"
+            )
+        raise SpliceRefusedError(
+            "it is the only entry under its parent, which would become null rather than empty; remove the parent"
+        )
+
+    # An alias item (`- *base`) composes to the anchored node itself, whose marks are the anchor's:
+    # its offsets then fall out of order with its neighbours, and no span drawn from them is its own.
+    offsets = [node.start_mark.index for node in siblings]
+    if offsets != sorted(set(offsets)) or not parent.start_mark.index <= offsets[0] <= parent.end_mark.index:
+        raise SpliceRefusedError(f"{REFORMAT_NEEDED}: an entry here is an alias, so its lines are not its own")
+
+    start = _line_start_of(source, parent, siblings[position])
+    if start is None:
+        raise SpliceRefusedError(f"{REFORMAT_NEEDED}: it shares its first line with its parent (a compact `- key:`)")
+    if position + 1 < len(siblings):
+        limit = _line_start_of(source, parent, siblings[position + 1])
+        if limit is None:
+            raise SpliceRefusedError(f"{REFORMAT_NEEDED}: the entry after it shares a line with it")
+    else:
+        limit = parent.end_mark.index
+    end = _content_end(source, start, limit)
+    if end <= start:
+        raise SpliceRefusedError(f"{REFORMAT_NEEDED}: its lines could not be told apart from its neighbours'")
+
+    start, comments = _attached_comments(source, start, _last_scalar_end_before(chain[0][0], start))
+    result = source[:start] + source[end:]
+    if result[:start] != source[:start] or result[start:] != source[end:]:
+        raise SpliceRefusedError(f"{REFORMAT_NEEDED}: the cut would change bytes outside the node")
+
+    expected = _without(_plain(data), path)
+    if expected is None or not _parses_back_to_plain(result, expected, yaml):
+        own = parent.value[position]  # a mapping's (key, value) pair, or the item
+        anchors = sorted({a for part in (own if isinstance(own, tuple) else (own,)) for a in _anchors_in(part)})
+        why = (
+            f"it defines {', '.join('&' + name for name in anchors)}, which the rest of the file may alias"
+            if anchors
+            else "the file without its lines does not parse back to the file without the node"
+        )
+        raise SpliceRefusedError(f"{REFORMAT_NEEDED}: {why}")
+    return Cut(
+        start=start,
+        end=end,
+        comments=comments,
+        first_line=source.count("\n", 0, start) + 1,
+        last_line=source.count("\n", 0, end - 1) + 1,
+        text=source[start:end],
+        result=result,
+    )
+
+
+def _children(container: Any) -> list[Any]:
+    """The nodes whose first line starts a child: a mapping's key nodes, a sequence's items."""
+    if container.id == "mapping":
+        return [key for key, _value in container.value]
+    return list(container.value)
+
+
+def _line_start_of(source: str, container: Any, node: Any) -> int | None:
+    """Offset of the line ``node`` (a child of ``container``) starts on, or None when it shares that line.
+
+    A sequence item starts at its ``-``, which the composer does not mark; it is
+    recovered as :func:`_entry_line_starts` recovers it. Anything other than
+    indentation before the child on its line (a compact ``- key:``, a flow
+    neighbour) is None: the line is not the child's alone.
+    """
+    content = node.start_mark.index
+    if container.id == "sequence":
+        dash = source.rfind("-", 0, content)
+        if dash < 0 or source[dash + 1 : content].strip():
+            return None
+        content = dash
+    line_start = source.rfind("\n", 0, content) + 1
+    if source[line_start:content].strip():
+        return None
+    return line_start
+
+
+def _attached_comments(source: str, start: int, floor: int) -> tuple[int, int]:
+    """``start`` (a line start) moved up over the comments that belong to its node; and how many it took.
+
+    A comment belongs to the node below it when it is a full line, directly
+    above (a blank line ends the walk: a comment block with a blank line under
+    it introduces a section, not this node), and at the node's own indentation
+    (a deeper one is the tail of the block before it). ``floor`` ends the walk
+    too: the end of the last scalar before the node, so a line inside a block
+    scalar that happens to start with ``#`` is never taken for a comment.
+    """
+    line = source[start : source.find("\n", start) if "\n" in source[start:] else len(source)]
+    indent = line[: len(line) - len(line.lstrip(" \t"))]
+    taken = 0
+    while start > 0:
+        above = source.rfind("\n", 0, start - 1) + 1
+        if above < floor:
+            break
+        text = source[above:start]
+        if not text.startswith(indent + "#"):
+            break
+        start = above
+        taken += 1
+    return start, taken
+
+
+def _last_scalar_end_before(root: Any, offset: int) -> int:
+    """The largest end of a scalar (a key, a value, a block scalar's last line) that ends at or before ``offset``."""
+    best = 0
+    stack = [root]
+    seen: set[int] = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if node.id == "scalar":
+            if node.end_mark.index <= offset:
+                best = max(best, node.end_mark.index)
+        elif node.id == "mapping":
+            for key, value in node.value:
+                stack.extend((key, value))
+        else:
+            stack.extend(node.value)
+    return best
+
+
+def _anchors_in(node: Any) -> list[str]:
+    """Every anchor defined in ``node``'s subtree, for the refusal that names them."""
+    found: list[str] = []
+    stack = [node]
+    seen: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        anchor = getattr(current, "anchor", None)
+        if anchor:
+            found.append(str(anchor))
+        if current.id == "mapping":
+            for key, value in current.value:
+                stack.extend((key, value))
+        elif current.id == "sequence":
+            stack.extend(current.value)
+    return sorted(set(found))
+
+
+def _without(tree: Any, path: list[Any]) -> Any:
+    """A copy of the plain ``tree`` with the node at ``path`` removed, or None when ``path`` is not in it."""
+    if not path:
+        return None
+    head, rest = path[0], path[1:]
+    if isinstance(tree, dict):
+        if head not in tree:
+            return None
+        if not rest:
+            return {k: v for k, v in tree.items() if k != head}
+        child = _without(tree[head], rest)
+        return None if child is None else {k: (child if k == head else v) for k, v in tree.items()}
+    if isinstance(tree, list):
+        if not isinstance(head, int) or not 0 <= head < len(tree):
+            return None
+        if not rest:
+            return tree[:head] + tree[head + 1 :]
+        child = _without(tree[head], rest)
+        return None if child is None else [child if i == head else v for i, v in enumerate(tree)]
+    return None
+
+
+def _parses_back_to_plain(spliced: str, expected: Any, yaml: YAML) -> bool:
+    """:func:`_parses_back_to` against an already-plain tree (the old one minus the node)."""
+    try:
+        reparsed = yaml.load(StringIO(spliced))
+    except Exception:  # any failure means "cannot be proven", as in _parses_back_to
+        return False
+    return bool(_plain(reparsed) == expected)

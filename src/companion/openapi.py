@@ -314,6 +314,225 @@ _TRASH_RESTORE_DESC = (
     "moves). After a restore the empty batch directory is removed (`rmdir`) and the manifest is renamed to "
     "`<trash_id>.restored.json`, never deleted (C-18)."
 )
+# `DELETE /v1/config/block` (hactl #201 PR 3, C-14, D-11) and `POST /v1/config/trash/empty` (C-18, D-12).
+_BLOCK_RM_LOADED_DESC = (
+    "True when Home Assistant loads the file (configuration.yaml, or a file it reaches through `!include`, "
+    "`!include_dir_*` or `homeassistant: packages:`), and so the apply runs `check_config` before and after the "
+    "write and restores the backup when the write adds an error or warning line, or when the check cannot run. "
+    "False: Home Assistant does not load the file, and the removal is not validated."
+)
+_CONFIG_BLOCK_RM_SCHEMA = {
+    "type": "object",
+    "required": [
+        "status",
+        "path",
+        "key",
+        "domain",
+        "loaded",
+        "removed",
+        "lines",
+        "comments",
+        "orphaned",
+        "takes_effect",
+    ],
+    "properties": {
+        "status": {"type": "string", "enum": ["dry_run", "removed"]},
+        "path": {"type": "string", "description": "The file, relative to the config directory."},
+        "key": {
+            "type": "string",
+            "description": "The node's address, as `ref scan` prints it (`shell_command.old`, `[3].sensor[0]`).",
+        },
+        "domain": {
+            "type": "string",
+            "nullable": True,
+            "description": (
+                "The integration the node belongs to as Home Assistant loads it: the top-level key "
+                "(`shell_command`; a labelled `sensor old` is `sensor`), or the key inside a package for a package "
+                "file. When Home Assistant loads the file at more than one place, the first in load order. Null "
+                "when Home Assistant does not load the file."
+            ),
+        },
+        "loaded": {"type": "boolean", "description": _BLOCK_RM_LOADED_DESC},
+        "removed": {
+            "type": "string",
+            "description": (
+                "The bytes that go (dry run: would go), exactly as they sit in the file: the key line through the "
+                "node's last content line, a comment on that line included, and the full-line comments directly "
+                "above it at its own indentation with no blank line between. Blank lines and comments after it "
+                "stay, and so does a deeper-indented comment above it (the tail of the block before)."
+            ),
+        },
+        "lines": {
+            "type": "array",
+            "items": {"type": "integer"},
+            "description": "`[first, last]`: the 1-based line numbers of `removed` in the file as it was.",
+        },
+        "comments": {
+            "type": "integer",
+            "description": "How many full-line comments directly above the node go with it (they are in `removed`).",
+        },
+        "orphaned": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "Files Home Assistant loads now only through an `!include` inside the node, and so stops loading, "
+                "config-relative, sorted. They stay on disk; `DELETE /v1/config/file` can move them. Usually empty."
+            ),
+        },
+        "takes_effect": {
+            "type": "string",
+            "description": (
+                "When Home Assistant notices: `after a restart of Home Assistant or a reload of <domain>`; for a file "
+                "it does not load (`loaded` false), `never by itself: Home Assistant does not load this file`. The "
+                "route writes the file and reloads nothing."
+            ),
+        },
+        "validated": {
+            "type": "boolean",
+            "description": (
+                "Apply only: true when `check_config` ran before and after the write and the write added no error "
+                "or warning line (one already there does not count). False when it did not run (`loaded` false, "
+                "or no validator in this deployment). A failed check never reaches this field: the backup is "
+                "restored and the answer is a 400 naming the new lines, or a 503 when the check could not run."
+            ),
+        },
+        "backup": {
+            "type": "string",
+            "description": "Apply only: the backup of the file as it was, in `.hactl_backups/` beside it (C-5).",
+        },
+    },
+}
+_CONFIG_BLOCK_RM_DESC = (
+    "Removes one key (with its value) or one list item, at any depth, from a YAML file, and changes no other "
+    "byte of the file. Dry run by default (C-4); the dry run makes every check the apply makes, shows the exact "
+    "text that goes and refuses with the same answer, except that it never runs `check_config`.\n\n"
+    "The splice is verified before anything is written: the result must parse to the old tree minus the node, "
+    "with every byte outside the removed lines unchanged. There is no whole-file fallback: a removal that cannot "
+    "be proven so is a 409 `reformatted would be needed`, naming why (a parent in flow style, a node sharing its "
+    "first line with its parent, an anchor the rest of the file aliases). Also 409: the last entry of a mapping "
+    "or list (the parent would become null; remove the parent), the only top-level entry (remove the file with "
+    "`DELETE /v1/config/file`), a file that changed while the request ran, and a node Home Assistant loads as, "
+    "inside, or holding an automation, script, template block or helper (`input_*`, `counter`, `timer`, "
+    "`schedule`): those have their own delete (`hactl auto delete`, `script delete`, `tpl delete`, "
+    "`helper delete`), which removes one entry as one body. An empty domain key goes.\n\n"
+    "The address is the one `ref scan` prints, matched against the file's own keys, so a key holding a dot "
+    "matches as written; an address readable two ways is a 400 naming both, a missing one a 404, and one that "
+    "runs into an `!include` a 404 naming the included file. Refused paths: outside the config directory (400), "
+    "`secrets.yaml` and `.storage` (403, C-3), `hactl/` and any `.hactl_backups` (409), a file that is not "
+    "`*.yaml`/`*.yml` (400). An `!include` pointer may go; `orphaned` lists the files Home Assistant then no "
+    "longer loads.\n\n"
+    "On apply the file is backed up (C-5). When Home Assistant loads the file, `check_config` runs before and "
+    "after the write: an error or warning line the write added restores the backup (400, naming the lines), and "
+    "so does a check that cannot run after it (503); one that cannot run before it writes nothing (503). "
+    "Nothing is reloaded: the change takes effect after a restart or the domain's reload (`takes_effect`)."
+)
+_TRASH_EMPTY_BATCH_SCHEMA = {
+    "type": "object",
+    "required": ["trash_id", "trash", "age_seconds", "files", "bytes"],
+    "properties": {
+        "trash_id": {"type": "string", "description": _TRASH_ID_DESC},
+        "trash": {"type": "string", "description": _TRASH_DIR_DESC},
+        "path": {"type": "string", "description": "The original path, from the manifest; absent with `problem`."},
+        "moved_at": {
+            "type": "string",
+            "description": "When the removal moved it (the manifest's `created`); absent with `problem`.",
+        },
+        "age_seconds": {
+            "type": "integer",
+            "description": (
+                "Its age in whole seconds: from the manifest's `created`, or, with `problem`, from the batch "
+                "directory's own modification time (the manifest file's when there is no directory)."
+            ),
+        },
+        "files": {
+            "type": "integer",
+            "description": (
+                "Files and symlinks removed from the batch directory (as on disk, not as the manifest says)."
+            ),
+        },
+        "bytes": {"type": "integer", "description": "Their sizes summed, the manifest's own size included."},
+        "problem": {
+            "type": "string",
+            "description": "Present when the manifest cannot be read or trusted, as `GET /v1/config/trash` says it.",
+        },
+    },
+}
+_TRASH_EMPTY_RECORD_SCHEMA = {
+    "type": "object",
+    "required": ["trash_id", "record", "age_seconds", "bytes"],
+    "properties": {
+        "trash_id": {"type": "string", "description": "The restored batch the record is of."},
+        "record": {
+            "type": "string",
+            "description": "The record, config-relative (`.hactl_backups/trash/<trash_id>.restored.json`).",
+        },
+        "age_seconds": {
+            "type": "integer",
+            "description": "Its age: from its `created` (the removal's), or its own modification time.",
+        },
+        "bytes": {"type": "integer", "description": "Its size."},
+    },
+}
+_TRASH_EMPTY_SCHEMA = {
+    "type": "object",
+    "required": ["status", "older_than_seconds", "batches", "records", "kept", "files", "bytes"],
+    "properties": {
+        "status": {"type": "string", "enum": ["dry_run", "emptied"]},
+        "older_than_seconds": {"type": "integer", "description": "The threshold, as given."},
+        "batches": {
+            "type": "array",
+            "description": "Every batch removed (dry run: that would be), oldest first.",
+            "items": _TRASH_EMPTY_BATCH_SCHEMA,
+        },
+        "records": {
+            "type": "array",
+            "description": "Every `.restored.json` record removed (dry run: that would be), oldest first.",
+            "items": _TRASH_EMPTY_RECORD_SCHEMA,
+        },
+        "kept": {"type": "integer", "description": "Batches and records younger than the threshold, which stay."},
+        "files": {"type": "integer", "description": "Every file and symlink removed, manifests and records included."},
+        "bytes": {"type": "integer", "description": "Their sizes summed: what the apply frees."},
+    },
+}
+_TRASH_EMPTY_BODY = {
+    "content": {
+        "application/json": {
+            "schema": {
+                "type": "object",
+                "required": ["older_than_seconds"],
+                "additionalProperties": False,
+                "properties": {
+                    "older_than_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": (
+                            "Remove what is at least this old, in seconds; `0` is everything. A JSON integer; a "
+                            "bool, a float, a string or a negative number is a 400."
+                        ),
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "A JSON boolean; anything else is a 400.",
+                    },
+                },
+            },
+        },
+    },
+    "required": True,
+}
+_TRASH_EMPTY_DESC = (
+    "Deletes trash batches and restored records at least `older_than_seconds` old: the one route that deletes "
+    "(C-18). Dry run by default (C-4); the dry run makes every check the apply makes and lists exactly what the "
+    "apply removes. A batch's age is its manifest's `created`; a batch whose manifest cannot be read or trusted is "
+    "aged by its directory's own modification time, so it can still be emptied. A `<trash_id>.restored.json` "
+    "record goes by the same rule.\n\n"
+    "Only under the trash's real path, and never through a link: every entry is `lstat`-ed and a symlink is "
+    "unlinked as the link, its target never touched. A name in the trash that is not a trash id is left alone. A "
+    "directory on another device inside a batch refuses the whole request (409, nothing removed). A failure "
+    "halfway is a 500 naming what was already removed. Nothing Home Assistant loads lives in the trash, so "
+    "`check_config` never runs, and no backup is kept: this is the deliberate end of the backup a removal left."
+)
 _RELATED_ENTITY_SCHEMA = {
     "type": "object",
     "required": ["entity_id", "stale", "related", "stale_refs"],
@@ -1309,6 +1528,39 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
         "tags": ["config"],
         "requestBody": _TRASH_RESTORE_BODY,
         "response_schema": _TRASH_RESTORE_SCHEMA,
+    },
+    ("POST", "/v1/config/trash/empty"): {
+        "summary": "Delete trash batches and records older than a threshold (dry-run or apply)",
+        "description": _TRASH_EMPTY_DESC,
+        "tags": ["config"],
+        "requestBody": _TRASH_EMPTY_BODY,
+        "response_schema": _TRASH_EMPTY_SCHEMA,
+    },
+    ("DELETE", "/v1/config/block"): {
+        "summary": "Remove one YAML key or list item from a file (dry-run or apply)",
+        "description": _CONFIG_BLOCK_RM_DESC,
+        "tags": ["config"],
+        "parameters": [
+            {
+                "name": "path",
+                "in": "query",
+                "required": True,
+                "schema": {"type": "string"},
+                "description": "Config-relative path of the YAML file.",
+            },
+            {
+                "name": "key",
+                "in": "query",
+                "required": True,
+                "schema": {"type": "string"},
+                "description": (
+                    "The node's address, as `ref scan` prints it: `shell_command.old`, `sensor[0]`, "
+                    "`[3].sensor[0]` (a list-rooted file starts with an index)."
+                ),
+            },
+            {"name": "dry_run", "in": "query", "required": False, "schema": {"type": "boolean", "default": True}},
+        ],
+        "response_schema": _CONFIG_BLOCK_RM_SCHEMA,
     },
     # Related graph
     ("GET", "/v1/related/entity"): {
