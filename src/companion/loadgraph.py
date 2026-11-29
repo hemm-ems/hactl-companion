@@ -211,3 +211,107 @@ def load_graph(base: str | Path) -> LoadGraph:
                 if _record(graph.members, root, member, location) is not None:
                     queue.append(member)
     return graph
+
+
+# ---------------------------------------------------------------------------
+# Mounts: where each loaded file's content sits in the config Home Assistant builds (D-11)
+# ---------------------------------------------------------------------------
+
+#: A config with more mounts than this is refused rather than walked: an include graph that
+#: large is a loop the cycle check missed or a tree nobody hand-maintains.
+MAX_MOUNTS = 20_000
+
+#: One step of an include chain: the including file (resolved) and the include node's path in it.
+Hop = tuple[str, tuple[Any, ...]]
+
+
+@dataclass(frozen=True)
+class Mount:
+    """One place Home Assistant loads a file: its content sits at ``prefix`` in the merged config.
+
+    ``prefix`` holds the keys and indices from the root of the config Home
+    Assistant builds to where the file's content lands; ``via`` the include
+    nodes that put it there, outermost first. A file included twice has two
+    mounts. ``!include`` and the ``*_merge_*`` tags put the content at the
+    include node's own position, ``!include_dir_named`` one level down under the
+    member's file stem, ``!include_dir_list`` one level down at its index.
+    """
+
+    file: str
+    prefix: tuple[Any, ...]
+    via: tuple[Hop, ...]
+
+
+def _include_paths(node: Any, path: tuple[Any, ...] = ()) -> list[tuple[tuple[Any, ...], str, str]]:
+    """Every ``(path, tag, raw target)`` in an unresolved tree, in document order."""
+    found: list[tuple[tuple[Any, ...], str, str]] = []
+    if isinstance(node, dict):
+        for key, child in node.items():
+            found.extend(_include_paths(child, (*path, str(key) if isinstance(key, str) else key)))
+    elif isinstance(node, list):
+        for index, child in enumerate(node):
+            found.extend(_include_paths(child, (*path, index)))
+    else:
+        tagged = include_tag(node)
+        if tagged is not None:
+            found.append((path, *tagged))
+    return found
+
+
+def load_mounts(base: str | Path) -> tuple[list[Mount], dict[str, Any]]:
+    """Every mount, in load order, and each mounted file's unresolved tree (None when it does not parse).
+
+    The walk :func:`load_graph` makes, keeping what that one drops: the position
+    each file's content takes. A file that does not parse is mounted (Home
+    Assistant reads it, and fails there) but names nothing; an unparseable
+    ``configuration.yaml`` raises :class:`GraphUnreadableError`, as there. A
+    cycle is cut where a file would include itself again.
+    """
+    root = os.path.realpath(base)
+    entry = os.path.join(root, CONFIGURATION_FILE)
+    yaml = YAML()
+    trees: dict[str, Any] = {}
+    mounts: list[Mount] = []
+    queue: deque[tuple[str, tuple[Any, ...], tuple[Hop, ...]]] = deque([(entry, (), ())])
+
+    while queue:
+        lexical, prefix, via = queue.popleft()
+        real = _inside(root, lexical)
+        if real is None or not os.path.isfile(real) or is_denied_path(Path(real), Path(root)):
+            continue
+        if any(hop_file == real for hop_file, _path in via):
+            continue
+        mounts.append(Mount(real, prefix, via))
+        if len(mounts) > MAX_MOUNTS:
+            raise GraphUnreadableError(
+                f"the include graph mounts more than {MAX_MOUNTS:,} files; it is not walked, so nothing is changed"
+            )
+        if real not in trees:
+            try:
+                with open(real, encoding="utf-8") as stream:
+                    trees[real] = yaml.load(stream)
+            except (YAMLError, UnicodeDecodeError, OSError) as exc:
+                if lexical == entry:
+                    msg = (
+                        f"{CONFIGURATION_FILE} cannot be read ({exc.__class__.__name__}), so what Home Assistant "
+                        f"loads cannot be known; nothing is changed until it can"
+                    )
+                    raise GraphUnreadableError(msg) from exc
+                trees[real] = None
+        context = os.path.dirname(lexical)
+        for path, tag, raw in _include_paths(trees[real]):
+            target = os.path.normpath(os.path.join(context, raw))
+            at = (*prefix, *path)
+            hop = (*via, (real, path))
+            if tag == "!include":
+                queue.append((target, at, hop))
+                continue
+            for index, member in enumerate(_dir_members(root, target)):
+                if tag == "!include_dir_named":
+                    place: tuple[Any, ...] = (*at, os.path.splitext(os.path.basename(member))[0])
+                elif tag == "!include_dir_list":
+                    place = (*at, index)
+                else:
+                    place = at
+                queue.append((member, place, hop))
+    return mounts, trees

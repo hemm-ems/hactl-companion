@@ -114,9 +114,12 @@ Every endpoint that declares a `dry_run` parameter (query or request body)
 defaults it to `true` in the spec **and** in the handler: a request that
 omits `dry_run` must not modify any file on disk. Scope note: the update
 endpoints (`PUT` on file/template/script/automation), `POST /v1/ref/replace`
-`DELETE /v1/config/file` (a path removal, C-18) and `POST
-/v1/config/trash/restore` (its way back, C-20; `dry_run` in the JSON body) offer
-dry-run; creates and entry deletes apply immediately and are covered by C-5.
+`DELETE /v1/config/file` (a path removal, C-18), `POST
+/v1/config/trash/restore` (its way back, C-20; `dry_run` in the JSON body),
+`POST /v1/config/trash/empty` (the one delete, C-18; in the body, and only an
+explicit JSON `false` applies) and `DELETE /v1/config/block` (one node out of a
+file, C-14) offer dry-run; creates and entry deletes apply immediately and are
+covered by C-5.
 
 - Enforced by: `tests/test_invariants.py::test_every_declared_dry_run_defaults_true`
   (spec), `::test_omitted_dry_run_never_touches_disk` (behavior),
@@ -139,9 +142,22 @@ to back up; what it must keep is the trash's bytes, which land unchanged at
 their old place (the same rename, the other way), and the manifest, kept as
 the `<trash_id>.restored.json` record.
 
+`DELETE /v1/config/block` (D-11) edits a file that stays, so it is backed up
+like any other write, before the file is written; the answer names the backup.
+
+The one write without a backup is `POST /v1/config/trash/empty` (D-12): what it
+deletes is the trash itself, the backup of a removal, and a backup of it would
+be another trash that nothing can empty. It is the deliberate exception, asked
+for with an age and an explicit `dry_run: false`, and it touches nothing outside
+the trash (C-18).
+
 - Enforced by: `tests/test_invariants.py::test_applied_write_backs_up_every_modified_file`
   (all file-mutating routes: a modified file has its backup, a removed one its
-  trash copy, a restored one the trash's bytes), `tests/test_config_write.py::test_apply_creates_backup`
+  trash copy, a restored one the trash's bytes; the trash empty changes nothing
+  outside the trash and removes exactly its probe's batch),
+  `tests/test_config_write.py::test_apply_creates_backup`,
+  `tests/test_config_block_rm.py::test_apply_cuts_exactly_the_node_and_keeps_every_other_byte`
+  (the backup holds the file as it was)
 
 ## C-6 — Validate or roll back on applied config writes
 
@@ -186,6 +202,14 @@ the trash (400), and so does a check that cannot run after the move (503);
 unavailable before the move, nothing is restored. The dry run never runs
 `check_config`; it reports `loaded`, whether the apply will.
 
+An applied `DELETE /v1/config/block` (D-11) is validated the same way when Home
+Assistant loads the file (`loaded`, from the include graph: configuration.yaml
+and everything it includes, packages and `!include_dir_*` members too): a line
+the removal added restores the backup (400), and so does a check that cannot
+run after the write (503); unavailable before it, nothing is written. A file
+Home Assistant does not load is not validated. The dry run reports `loaded` and
+never runs the check.
+
 - Enforced by: `tests/test_invariants.py::test_no_write_validates_by_the_verdict_alone`
   (every file-mutating route: which ones reach `check_config` is declared, each
   asks before and after, and a warning it added refuses the write with the disk
@@ -212,7 +236,12 @@ unavailable before the move, nothing is restored. The dry run never runs
   (a new warning, a new error, unavailable after), `::test_unavailable_validation_before_the_move_restores_nothing`,
   `::test_a_path_home_assistant_loads_now_is_validated_though_its_removal_was_not`,
   `::test_an_unloaded_removal_is_restored_unvalidated`,
-  `tests/integration/test_live.py::TestConfigTrash::test_restoring_a_package_member_is_validated_and_the_config_valid`
+  `tests/integration/test_live.py::TestConfigTrash::test_restoring_a_package_member_is_validated_and_the_config_valid`,
+  `tests/test_config_block_rm.py::test_a_removal_that_breaks_the_config_is_rolled_back_byte_identical`
+  (a new warning, unavailable after), `::test_a_check_that_cannot_run_before_writes_nothing`,
+  `::test_a_problem_already_there_does_not_block`, `::test_a_file_home_assistant_does_not_load_is_not_validated`,
+  `tests/integration/test_live.py::TestConfigBlockRm` (a real removal keeps the config valid; a breaking one is
+  restored byte for byte)
 
 ## C-7 — The spec is generated and complete
 
@@ -491,6 +520,17 @@ name that matches. A file it cannot verify is re-serialized whole, and each of
 that file's `changes[]` carries `reformatted: true`, in a dry run as well as on
 apply.
 
+`DELETE /v1/config/block` (D-11) removes one node, a key with its value or one
+list item at any depth, and is held to this rule with **no fallback**
+(`surgical.splice_out`). The span is the node's first line through its last
+content line, plus the full-line comments directly above it at its own
+indentation with no blank line between; the result is proven to parse to the old tree minus exactly that node,
+with every byte outside the span the old byte. What cannot be proven so is a
+409 `reformatted would be needed` naming why (a flow-style parent, a node that
+shares its first line with its parent, an anchor the rest of the file aliases),
+and nothing is written: the route exists to remove a key from a hand-maintained
+`configuration.yaml`, where a re-serialized file is the defect itself.
+
 A route that rewrites a whole file by nature (`PUT /v1/config/file`, whose
 caller supplies the content) declares a `whole_file_reason` instead. The canary
 enforces the choice.
@@ -507,7 +547,10 @@ enforces the choice.
   `ref replace`: a hand-maintained multi-entry file, several files across an
   `!include` graph, quoted/literal/folded/plain-multiline scalars, CRLF + BOM,
   aliases, merge keys, and the split-token and unquotable-replacement
-  fallbacks); `tests/integration/test_live.py::TestRefReplace::test_apply_changes_only_the_token_lines_and_ha_still_loads_the_file`;
+  fallbacks); `tests/test_config_block_rm.py` (top-level, nested and list-item
+  removals cut exactly their bytes; attached comments go, comments after a blank
+  line stay; a `#` line inside a block scalar is not a comment; CRLF; the
+  refusals that would need a reformat); `tests/integration/test_live.py::TestRefReplace::test_apply_changes_only_the_token_lines_and_ha_still_loads_the_file`;
   `tests/integration/test_live.py::TestSurgicalWrites`
   (a real HA loads the spliced file, and the same edit through HA's own
   `/api/config/automation/config/<id>` is shown re-serializing the whole file —
@@ -582,7 +625,7 @@ key material.
   `::TestValidateRefusesNonWireGuard`, and
   `tests/test_wg_supervisor.py::TestReconcileReadsThePasteAsWgQuickWill`
 
-## C-18 — A delete moves, never unlinks
+## C-18 — A delete moves, never unlinks (except when the trash is emptied)
 
 A route that removes a file or directory from `/config` (`DELETE
 /v1/config/file`) moves it, with one `os.rename`, to
@@ -595,6 +638,28 @@ the empty scaffolding of a move that was refused, moved back or restored
 (C-20). The one `rmdir` outside the backups is a restore taking back the empty
 parent directories that same request created, when it is refused or moved
 back; nothing that was there before the request is ever removed.
+
+**The one exception: `POST /v1/config/trash/empty` (D-12).** It is the only
+route that deletes, and it deletes only inside the trash:
+
+- every path it touches is joined below the trash's **realpath** and checked
+  by its normalized text to lie strictly inside it (`trash._below`); a trash
+  that resolves outside the config directory is refused (409);
+- it selects only trash-id names (`<id>/`, `<id>.manifest.json`,
+  `<id>.restored.json`), and only those at least `older_than_seconds` old by
+  the manifest's `created` (a record's `created` likewise); a batch whose
+  manifest cannot be read or trusted is aged by its directory's own `lstat`
+  mtime (the manifest file's when there is no directory), a record by its own;
+- it walks by `lstat` and removes by `unlink`/`rmdir` only, bottom-up: a
+  symlink is unlinked as the link and never followed, wherever it points;
+- a directory on another device inside a batch (a mount) is refused before
+  anything goes (409), and entered nowhere;
+- a failure halfway is a 500 naming what was emptied before it; the batch's
+  directory goes before its manifest, so a half-emptied batch is still listed.
+
+It needs an explicit `dry_run: false`; the dry run lists the same batches,
+records and bytes. No `check_config` runs (Home Assistant never loads the
+trash) and nothing is backed up (C-5).
 
 A rename is atomic on one filesystem and impossible across two. There it fails
 with `EXDEV`, and the route answers 409 with nothing moved. The same holds for
@@ -630,7 +695,8 @@ not block unrelated cleanup (C-6 says how a loaded one is validated).
   delete), `::test_an_applied_write_never_unlinks_what_it_did_not_create` (over
   every file writer: nothing pre-existing vanishes except into the trash,
   byte-identical, and no unlink-family call outside the backups; for a removal,
-  the manifest lists exactly what moved), `::test_a_refused_rename_moves_nothing_and_copies_nothing`
+  the manifest lists exactly what moved; for the trash empty, every unlink and
+  rmdir lies inside the trash and its probe's batch is gone), `::test_a_refused_rename_moves_nothing_and_copies_nothing`
   (`EXDEV` and `EBUSY`: 409, disk unchanged, no copy call);
   `tests/test_config_rm.py` (traversal, symlinks, the refuse list, the include
   graph, the cap, the failed rename); `tests/test_config_trash.py::test_a_refused_restore_takes_back_the_parents_it_created`,
@@ -638,7 +704,11 @@ not block unrelated cleanup (C-6 says how a loaded one is validated).
   one `rmdir` outside the backups); `tests/integration/test_live.py::test_config_rm_*`
   (one device and the inode kept, a missing `!include` target invalid per
   `check_config`, a breaking `packages/` member moved back, an unloaded tree in
-  the trash with its manifest)
+  the trash with its manifest); `tests/test_config_trash_empty.py` (age
+  selection, damaged batches by mtime, records, symlinks unlinked never
+  followed, a batch directory that is a link, non-id names untouched, a trash
+  outside the config refused, another device refused, strict body types, a
+  failure halfway); `tests/integration/test_live.py::TestConfigTrash::test_trash_empty_after_an_rm`
 
 ## C-19 — A search widened past the config graph never widens the write
 

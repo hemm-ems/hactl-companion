@@ -14,7 +14,10 @@ it shares the hidden root the C-5 backups already use, so the trash is the
 backup a removal leaves behind (C-5 accepts it as such).
 
 There is no automatic expiry (decided 2026-11-29: a delete that disappears on
-a timer is a surprise). :func:`move_back` undoes a removal whose validation
+a timer is a surprise). ``POST /v1/config/trash/empty`` (D-12) is the one way
+anything in the trash is deleted, asked for with an age and an explicit
+``dry_run: false``: :func:`plan_empty` and :func:`empty`, the only unlinks C-18
+allows. :func:`move_back` undoes a removal whose validation
 failed; ``POST /v1/config/trash/restore`` (D-8, C-20) undoes a finished one,
 through :func:`plan_restore`, :func:`put_back` and :func:`close_restore`. A
 restored batch leaves its manifest behind as ``<trash_id>.restored.json``:
@@ -752,3 +755,212 @@ def close_restore(plan: RestorePlan) -> Path:
         raise OSError(errno.EEXIST, f"{record} exists")
     os.rename(plan.stored.manifest, record)
     return record
+
+
+# ---------------------------------------------------------------------------
+# Emptying the trash (D-12): the one place C-18 lets anything be unlinked
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class EmptyItem:
+    """One batch or record the empty removes: its top-level paths in the trash and its answer row."""
+
+    trash_id: str
+    age_seconds: int
+    paths: list[Path]  # the batch directory and/or its manifest; or the record
+    files: int  # every file and symlink these paths hold, the manifest or record included
+    bytes: int
+    row: dict[str, Any]
+
+
+@dataclass
+class EmptyPlan:
+    """What ``POST /v1/config/trash/empty`` removes, every check passed, oldest first."""
+
+    trash: Path | None
+    device: int
+    batches: list[EmptyItem] = field(default_factory=list)
+    records: list[EmptyItem] = field(default_factory=list)
+    kept: int = 0
+
+    @property
+    def files(self) -> int:
+        return sum(item.files for item in [*self.batches, *self.records])
+
+    @property
+    def bytes(self) -> int:
+        return sum(item.bytes for item in [*self.batches, *self.records])
+
+
+class EmptyFailedError(Exception):
+    """The empty stopped halfway: ``done`` were removed, ``failed`` was not (or only partly)."""
+
+    def __init__(self, done: list[str], failed: str, cause: OSError) -> None:
+        super().__init__(failed)
+        self.done = done
+        self.failed = failed
+        name = errno.errorcode.get(cause.errno or 0, "OSError")
+        self.reason = f"{name}: {cause.strerror}" if cause.strerror else name
+
+
+def _below(trash: Path, path: str) -> Path:
+    """``path``, proven to be strictly inside the resolved trash by its normalized text (never by following it)."""
+    normal = os.path.normpath(path)
+    if not normal.startswith(str(trash) + os.sep):
+        raise RefusedError(f"{path} is not inside {BACKUP_DIRNAME}/{TRASH_DIRNAME}")
+    return Path(normal)
+
+
+def _measure(trash: Path, top: Path, device: int) -> tuple[int, int]:
+    """Files and symlinks under ``top`` (itself included) and their sizes, by ``lstat``; links never followed.
+
+    A directory on another device is a mount inside the trash that no removal
+    made: refused, so the empty never reaches into another filesystem.
+    """
+    files = size = 0
+    stack = [top]
+    while stack:
+        current = stack.pop()
+        info = os.lstat(current)
+        if stat.S_ISDIR(info.st_mode):
+            if info.st_dev != device:
+                raise RefusedError(
+                    f"{os.path.relpath(current, trash.parent.parent)} is another filesystem mounted inside the "
+                    "trash; nothing is removed"
+                )
+            with os.scandir(current) as entries:
+                stack.extend(_below(trash, os.path.join(current, entry.name)) for entry in entries)
+        else:
+            files += 1
+            size += info.st_size
+    return files, size
+
+
+def _age(created: str | None, fallback: Path, now: datetime) -> int:
+    """Whole seconds since ``created`` (ISO 8601), or since ``fallback``'s own mtime when it is not one; never < 0."""
+    moment: float | None = None
+    if created:
+        try:
+            parsed = datetime.fromisoformat(created)
+        except ValueError:
+            parsed = None
+        if parsed is not None and parsed.tzinfo is not None:
+            moment = parsed.timestamp()
+    if moment is None:
+        moment = os.lstat(fallback).st_mtime
+    return max(0, int(now.timestamp() - moment))
+
+
+def _record_created(path: Path) -> str | None:
+    """A restored record's ``created`` (the removal's), or None when the record cannot be read as one."""
+    try:
+        with open(path, encoding="utf-8") as stream:
+            doc = json.load(stream)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    created = doc.get("created") if isinstance(doc, dict) else None
+    return created if isinstance(created, str) else None
+
+
+def plan_empty(root: Path, older_than_seconds: int, *, now: datetime | None = None) -> EmptyPlan:
+    """Every batch and record at least ``older_than_seconds`` old, measured; RefusedError for a mount inside.
+
+    A batch is aged by its manifest's ``created``; one whose manifest cannot be
+    read or trusted by its directory's own mtime (the manifest file's when there
+    is no directory), so a batch nobody can restore can still be emptied. A
+    record goes by its ``created`` (the removal's), else its own mtime. A name
+    that is not a trash id is never selected.
+    """
+    moment = now or datetime.now(UTC)
+    trash = _trash_dir(root)
+    if trash is None:
+        return EmptyPlan(trash=None, device=0)
+    found = EmptyPlan(trash=trash, device=os.lstat(trash).st_dev)
+    for trash_id in _stored_ids(trash):
+        stored = read_stored(trash, trash_id)
+        paths = [_below(trash, str(p)) for p in (stored.directory, stored.manifest) if os.path.lexists(p)]
+        age = _age(stored.created if stored.readable else None, paths[0], moment)
+        if age < older_than_seconds:
+            found.kept += 1
+            continue
+        files = size = batch_files = 0
+        for path in paths:
+            count, measured = _measure(trash, path, found.device)
+            files += count
+            size += measured
+            if path == stored.directory:
+                batch_files = count
+        row: dict[str, Any] = {
+            "trash_id": trash_id,
+            "trash": os.path.relpath(stored.directory, root),
+            "age_seconds": age,
+            "files": batch_files,
+            "bytes": size,
+        }
+        if stored.readable:
+            row |= {"path": stored.rel, "moved_at": stored.created}
+        else:
+            row["problem"] = stored.problem
+        found.batches.append(EmptyItem(trash_id, age, paths, files, size, row))
+    with os.scandir(trash) as entries:
+        names = sorted(entry.name for entry in entries)
+    for name in names:
+        trash_id = name[: -len(RESTORED_SUFFIX)]
+        if not name.endswith(RESTORED_SUFFIX) or not is_trash_id(trash_id):
+            continue
+        record = _below(trash, os.path.join(trash, name))
+        if not stat.S_ISREG(os.lstat(record).st_mode):
+            continue
+        age = _age(_record_created(record), record, moment)
+        if age < older_than_seconds:
+            found.kept += 1
+            continue
+        size = os.lstat(record).st_size
+        row = {"trash_id": trash_id, "record": os.path.relpath(record, root), "age_seconds": age, "bytes": size}
+        found.records.append(EmptyItem(trash_id, age, [record], 1, size, row))
+    found.batches.sort(key=lambda item: (-item.age_seconds, _id_order(item.trash_id)))
+    found.records.sort(key=lambda item: (-item.age_seconds, _id_order(item.trash_id)))
+    return found
+
+
+def _remove(trash: Path, top: Path, device: int) -> None:
+    """Delete ``top`` and everything under it, bottom-up, by ``lstat``: a symlink is unlinked, never followed.
+
+    Only names joined below the resolved trash are touched (:func:`_below`), a
+    directory is entered only on the trash's own device, and ``rmdir`` runs only
+    after a directory's entries are gone.
+    """
+    stack: list[tuple[Path, bool]] = [(top, False)]
+    while stack:
+        current, emptied = stack.pop()
+        info = os.lstat(current)
+        if not stat.S_ISDIR(info.st_mode):
+            os.unlink(current)
+            continue
+        if emptied:
+            os.rmdir(current)
+            continue
+        if info.st_dev != device:
+            raise OSError(errno.EXDEV, "another filesystem is mounted here", str(current))
+        stack.append((current, True))
+        with os.scandir(current) as entries:
+            stack.extend((_below(trash, os.path.join(current, entry.name)), False) for entry in entries)
+
+
+def empty(found: EmptyPlan) -> None:
+    """Remove what :func:`plan_empty` selected; on an ``OSError``, :class:`EmptyFailedError` names what went.
+
+    A batch's directory goes before its manifest, so a batch interrupted halfway
+    is still listed (as a damaged batch) and can be emptied again.
+    """
+    if found.trash is None:
+        return
+    done: list[str] = []
+    for item in [*found.batches, *found.records]:
+        try:
+            for path in item.paths:
+                _remove(found.trash, path, found.device)
+        except OSError as exc:
+            raise EmptyFailedError(done, item.trash_id, exc) from exc
+        done.append(item.trash_id)

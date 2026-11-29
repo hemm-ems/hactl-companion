@@ -251,6 +251,27 @@ def _seed_trash_listing(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> No
     (trash_dir / "20261129T100000Z").mkdir()
 
 
+def _seed_trash_to_empty(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A healthy batch (``path``, ``moved_at``), a damaged one (``problem``) and a restored record (``records``)."""
+    _seed_orphan_tree(config_dir, monkeypatch)
+    _trash_batch(config_dir, "20261127T100000Z", "notebooks")
+    trash_dir = config_dir / BACKUP_DIRNAME / trash.TRASH_DIRNAME
+    (trash_dir / "20261129T100000Z").mkdir()
+    (trash_dir / ("20261126T100000Z" + trash.RESTORED_SUFFIX)).write_text("{}\n", encoding="utf-8")
+
+
+def _seed_block_target(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A loaded configuration.yaml with a commented ``shell_command`` child and an ``!include`` pointer."""
+    path = config_dir / "configuration.yaml"
+    path.write_text(
+        path.read_text(encoding="utf-8")
+        + "shell_command:\n  # superseded\n  old: echo old\n  keep: echo keep\n"
+        + "shell_command extra: !include shell_extra.yaml\n",
+        encoding="utf-8",
+    )
+    (config_dir / "shell_extra.yaml").write_text("extra_one: echo one\n", encoding="utf-8")
+
+
 def _seed_trash_restore(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A batch whose original's parents are gone too, so the restore reports ``recreated``."""
     (config_dir / "esphome" / "archive").mkdir(parents=True)
@@ -537,6 +558,40 @@ RESPONSE_PROBES: dict[tuple[str, str], tuple[Probe, ...]] = {
             json_body={"trash_id": "20261129T100000Z", "dry_run": False},
             setup=_seed_trash_restore_loaded,
             expect={"status": "restored", "loaded": True, "validated": True},
+        ),
+    ),
+    ("POST", "/v1/config/trash/empty"): (
+        Probe(
+            "/v1/config/trash/empty",
+            label="dry",
+            json_body={"older_than_seconds": 0},
+            setup=_seed_trash_to_empty,
+            expect={"status": "dry_run", "kept": 0},
+        ),
+        Probe(
+            "/v1/config/trash/empty",
+            label="apply",
+            json_body={"older_than_seconds": 0, "dry_run": False},
+            expect={"status": "emptied", "kept": 0},
+        ),
+    ),
+    ("DELETE", "/v1/config/block"): (
+        Probe(
+            "/v1/config/block?path=configuration.yaml&key=shell_command.old",
+            label="dry",
+            setup=_seed_block_target,
+            expect={"status": "dry_run", "comments": 1, "domain": "shell_command", "loaded": True},
+        ),
+        Probe(
+            "/v1/config/block?path=configuration.yaml&key=shell_command.old&dry_run=false",
+            label="apply",
+            expect={"status": "removed", "validated": True},
+        ),
+        # An `!include` pointer: what it loaded is orphaned (and stays on disk).
+        Probe(
+            "/v1/config/block?path=configuration.yaml&key=shell_command%20extra",
+            label="include",
+            expect={"status": "dry_run", "orphaned": ["shell_extra.yaml"]},
         ),
     ),
     ("GET", "/v1/config/block"): (
