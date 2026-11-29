@@ -258,3 +258,37 @@ def test_replace_reports_both_sources_unwritable_and_leaves_them(
     assert all(u["reason"] == f"config entry {u['entry_id']} (use the options flow)" for u in body["unwritable"])
     after = {e["entry_id"]: e["options"] for e in _stored_entries()}
     assert {k: after[k] for k in helper_entries.values()} == {k: before[k] for k in helper_entries.values()}
+
+
+def _entities(companion_url: str, headers: dict[str, str], **params: str) -> dict[str, Any]:
+    r = requests.get(f"{companion_url}/v1/ref/entities", params=params, headers=headers, timeout=60)
+    assert r.status_code == 200, r.text
+    body: dict[str, Any] = r.json()
+    return body
+
+
+def test_entities_enumerates_the_esphome_node_and_the_helper_options(
+    companion_url: str, ha_token: str, helper_entries: dict[str, str]
+) -> None:
+    """hactl-companion #169: ``ref validate`` needs the ids that live only outside the YAML config."""
+    headers = {"Authorization": f"Bearer {ha_token}"}
+    _scan_until(companion_url, headers, SOURCE, "entries", want=3)
+
+    plain = _entities(companion_url, headers)
+    body = _entities(companion_url, headers, sources="esphome,entries")
+
+    found = {(e["source"], e["location"], e["path"], e["matched_value"]) for e in body["entities"]}
+    assert ("esphome", f"{ESPHOME_DIR}/node.yaml", "sensor[0].entity_id", ESPHOME_SOURCE) in found
+    for domain, path in (("group", "options.entities[0]"), ("min_max", "options.entity_ids[0]")):
+        entry_id = helper_entries[domain]
+        assert ("entries", f"config_entry:{entry_id}", path, SOURCE) in found, (domain, sorted(found))
+    template = [e for e in body["entities"] if e.get("entry_id") == helper_entries["template"]]
+    assert {(e["path"], e["matched_value"], e["domain"]) for e in template} == {("options.state", SOURCE, "template")}
+    # HA's onboarding entries (met, sun, ...) share the file and are not helpers: never read.
+    assert {e["domain"] for e in body["entities"] if e["source"] == "entries"} <= {"group", "min_max", "template"}
+    assert SECRET_TARGET not in json.dumps(body), "an ESPHome secrets.yaml or build file was read"
+    assert [(r["source"], r["present"]) for r in body["searched"]] == [("esphome", True), ("entries", True)]
+    assert body["searched"][1]["scope"] == "helpers"
+    # Without `sources` both ids are invisible: the gap #169 reported.
+    assert not {SOURCE, ESPHOME_SOURCE} & {e["matched_value"] for e in plain["entities"]}
+    assert "searched" not in plain

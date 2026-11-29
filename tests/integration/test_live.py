@@ -7,7 +7,10 @@ import json
 import re
 import subprocess
 import time
+from collections.abc import Iterator
+from typing import Any
 
+import pytest
 import requests
 
 
@@ -2147,3 +2150,92 @@ class TestConfigTrash:
         finally:
             _write_config_file(companion_url, auth_headers, "configuration.yaml", original)
             _drop("hactl_tr_pkgs", "hactl_tr_num")
+
+
+VALIDATE_INCLUDE = "hactl_validate_numbers.yaml"
+_NO_MAX_TAIL = "required key 'max' not provided"
+
+
+def _ha_check_config(ha_url: str, ha_token: str) -> dict[str, Any]:
+    r = requests.post(
+        f"{ha_url}/api/config/core/check_config", headers={"Authorization": f"Bearer {ha_token}"}, timeout=90
+    )
+    assert r.status_code == 200, r.text
+    body: dict[str, Any] = r.json()
+    return body
+
+
+class TestConfigWriteValidation:
+    """C-6 / D-9 (#165): a write is compared with the config check before it, error AND warning lines.
+
+    Observed on HA 2026.11.2 (this rig), and what the comparison is built on
+    (``core_api.problem_key``):
+
+    * an ``input_number`` without ``max`` answers ``"result": "valid"`` with the
+      breakage under ``warnings`` (``Invalid config for 'input_number' at <file>,
+      line N: required key 'max' not provided``) — the verdict alone kept it;
+    * the line is the entry's position, so it moves when lines above it change;
+    * while the config fails to load (a missing ``!include`` target), HA reports
+      only that error: the warnings behind it are not reported at all.
+    """
+
+    @pytest.fixture
+    def numbers_included(self, companion_url: str, auth_headers: dict[str, str], _ha_ready: None) -> Iterator[str]:
+        original = _read_config_file(companion_url, auth_headers, "configuration.yaml")
+        assert original is not None
+        assert not re.search(r"^input_number( |:)", original, re.MULTILINE), "the rig grew an input_number key"
+        _seed_files({VALIDATE_INCLUDE: "hactl_v_a:\n  min: 0\n  max: 1\n"})
+        _seed_files({"configuration.yaml": original.rstrip("\n") + f"\ninput_number: !include {VALIDATE_INCLUDE}\n"})
+        try:
+            yield original
+        finally:
+            _seed_files({"configuration.yaml": original})
+            _drop(VALIDATE_INCLUDE)
+
+    def test_a_write_that_only_ha_warns_about_is_rolled_back_byte_for_byte(
+        self, companion_url: str, auth_headers: dict[str, str], ha_url: str, ha_token: str, numbers_included: str
+    ) -> None:
+        assert not _ha_check_config(ha_url, ha_token).get("warnings"), "the rig's config is not clean to start with"
+        before = _read_config_file(companion_url, auth_headers, VALIDATE_INCLUDE)
+
+        r = _write_config_file(companion_url, auth_headers, VALIDATE_INCLUDE, "hactl_v_a:\n  min: 0\n")
+
+        assert r.status_code == 400, f"HA's warning did not undo the write: {r.status_code} {r.text}"
+        assert _NO_MAX_TAIL in r.text and "Backup restored" in r.text, r.text
+        assert _read_config_file(companion_url, auth_headers, VALIDATE_INCLUDE) == before
+        assert not _ha_check_config(ha_url, ha_token).get("warnings")
+
+    def test_a_write_that_repairs_one_of_two_problems_passes(
+        self, companion_url: str, auth_headers: dict[str, str], ha_url: str, ha_token: str, numbers_included: str
+    ) -> None:
+        """Fixing the first entry moves the second one's warning from line 3 to line 4; that is no new problem."""
+        _seed_files({VALIDATE_INCLUDE: "hactl_v_a:\n  min: 0\nhactl_v_b:\n  min: 0\n"})
+        warned = _ha_check_config(ha_url, ha_token)["warnings"] or ""
+        assert warned.count(_NO_MAX_TAIL) == 2 and "line 3" in warned, warned
+
+        r = _write_config_file(
+            companion_url, auth_headers, VALIDATE_INCLUDE, "hactl_v_a:\n  min: 0\n  max: 1\nhactl_v_b:\n  min: 0\n"
+        )
+
+        assert r.status_code == 200, r.text
+        assert r.json()["validated"] is True
+        left = _ha_check_config(ha_url, ha_token)["warnings"] or ""
+        assert left.count(_NO_MAX_TAIL) == 1 and "line 4" in left, f"the oracle moved: {left}"
+
+    def test_a_load_failure_hides_the_warnings_behind_it(
+        self, ha_url: str, ha_token: str, numbers_included: str
+    ) -> None:
+        """The blind spot D-9 records: nothing is compared while the config does not load."""
+        _seed_files({VALIDATE_INCLUDE: "hactl_v_a:\n  min: 0\n"})
+        assert _NO_MAX_TAIL in (_ha_check_config(ha_url, ha_token)["warnings"] or "")
+        _seed_files(
+            {
+                "configuration.yaml": numbers_included.rstrip("\n")
+                + f"\ninput_number: !include {VALIDATE_INCLUDE}\nsensor hactlv: !include hactl_v_absent.yaml\n"
+            }
+        )
+
+        body = _ha_check_config(ha_url, ha_token)
+
+        assert body["result"] == "invalid" and "hactl_v_absent.yaml" in (body["errors"] or ""), body
+        assert not body.get("warnings"), f"HA now reports warnings behind a load failure: {body}"

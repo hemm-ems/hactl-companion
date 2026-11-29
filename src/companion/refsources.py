@@ -44,6 +44,7 @@ supplies the path, and it copies three identity fields and
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from collections.abc import Iterator
@@ -60,11 +61,13 @@ from companion.refscan import (
     SKIP_MISSING,
     SKIP_UNPARSEABLE,
     SKIP_UNREADABLE,
+    EntityRef,
     ScanHit,
     SkipLog,
     _record_skip,
     _scan_tree,
     _target_pattern,
+    entity_refs,
     render_path,
 )
 from companion.yaml_resolver import include_dir_files
@@ -89,7 +92,7 @@ ESPHOME_DIR = "esphome"
 #: The one ``.storage`` file this module reads, by a key fixed here.
 CONFIG_ENTRIES_LOCATION = ".storage/core.config_entries"
 
-#: Config-entry domains whose options ``ref grep`` searches. Every core helper
+#: Config-entry domains whose options ``ref grep`` and ``ref entities`` search. Every core helper
 #: whose config flow is a ``SchemaConfigFlowHandler`` (HA 2026.11.2: integration
 #: manifest ``integration_type: helper`` and ``config_flow.py`` built on that
 #: handler). That handler stores the whole user input in ``options`` and nothing
@@ -103,6 +106,9 @@ CONFIG_ENTRIES_LOCATION = ".storage/core.config_entries"
 #: which fails closed. ``otp`` is a helper and absent on purpose: its flow is not
 #: schema-based and its token lives in ``data``. ``ref scan`` and ``ref replace``
 #: read every entry, because they report only the caller's own target back.
+#: ``ref entities`` returns text it found too, every entity-shaped token, and a
+#: credential can hold one (``my.secret_pw``, a fragment of a token), so it reads
+#: these domains only (D-10).
 GREP_ENTRY_DOMAINS: frozenset[str] = frozenset(
     {
         "derivative",
@@ -487,6 +493,37 @@ def scan_extra_sources(
             )
     hits.sort(key=lambda h: (h.location, h.path))
     return hits
+
+
+def scan_extra_sources_for_entities(
+    base: str | Path,
+    sources: tuple[str, ...],
+    *,
+    skipped: SkipLog | None,
+    searched: SearchedLog | None,
+) -> list[EntityRef]:
+    """``ref entities``' enumeration over ``esphome`` and ``entries``, when asked for (hactl-companion #169).
+
+    The config half is :func:`companion.refscan.scan_yaml_for_entities`; this is
+    the same leaf walk (:func:`companion.refscan.entity_refs`) over the readers
+    ``ref scan`` uses. Over entries it reads :data:`GREP_ENTRY_DOMAINS` only, as
+    ``ref grep`` does: every token found is sent back, so over every entry a
+    credential with an entity-shaped fragment would be too (D-10).
+    """
+    refs: list[EntityRef] = []
+    if SOURCE_ESPHOME in sources:
+        for location, tree in iter_esphome_trees(base, skipped=skipped, searched=searched):
+            refs.extend(dataclasses.replace(ref, source=SOURCE_ESPHOME) for ref in entity_refs(tree, location))
+    if SOURCE_ENTRIES in sources:
+        for entry in iter_entry_options(base, skipped=skipped, searched=searched, domains=GREP_ENTRY_DOMAINS):
+            refs.extend(
+                dataclasses.replace(
+                    ref, source=SOURCE_ENTRIES, entry_id=entry.entry_id, domain=entry.domain, title=entry.title
+                )
+                for ref in entity_refs({"options": entry.options}, entry.location)
+            )
+    refs.sort(key=lambda r: (r.location, r.path))
+    return refs
 
 
 def unwritable_records(hits: list[ScanHit], replacement: str) -> list[dict[str, Any]]:

@@ -30,7 +30,7 @@ import pytest
 from aiohttp.test_utils import TestClient
 from ruamel.yaml import YAML
 
-from companion import trash
+from companion import core_api, trash
 from companion.backups import BACKUP_DIRNAME
 from companion.openapi import ENDPOINT_META
 from companion.refsources import ESPHOME_DIR, SEARCH_ONLY_SOURCES
@@ -118,6 +118,9 @@ def _seed_ref_target(config_dir: Path) -> None:
 #   surgical: the file this route writes — C-14 sweeps it and proves the write
 #           left every byte outside its own entry alone. A route that rewrites a
 #           whole file by nature must give a `whole_file_reason` instead.
+#   check_config: True when this probe's apply reaches HA's `check_config` —
+#           C-6 sweeps every probe and proves which ones do, and that each one
+#           compares before and after instead of reading the verdict.
 def _seed_orphan_tree(config_dir: Path) -> None:
     """A tree Home Assistant does not load, for the path-removal probe."""
     (config_dir / "notebooks" / "sub").mkdir(parents=True)
@@ -171,6 +174,7 @@ FILE_WRITES: dict[tuple[str, str], dict[str, Any]] = {
         "gated": True,
         "apply": {"url": "/v1/config/file?path=automations.yaml&dry_run=false"},
         "no_wiring_reason": "caller names the path explicitly; HA check_config validates the result (C-6)",
+        "check_config": True,
     },
     ("PUT", "/v1/config/template"): {
         "surgical": "template.yaml",
@@ -432,6 +436,71 @@ def _trash_batches(snapshot: dict[str, bytes]) -> set[str]:
     return {
         str(prefix / Path(name).relative_to(prefix).parts[0]) for name in snapshot if Path(name).is_relative_to(prefix)
     }
+
+
+# ---------------------------------------------------------------------------
+# C-6: validate or roll back, by comparing check_config before and after
+# ---------------------------------------------------------------------------
+
+_CLEAN = core_api.ConfigReport(True, (), ())
+_WARNED = core_api.ConfigReport(
+    True, (), ("Invalid config for 'input_number' at probe.yaml, line 1: required key 'max' not provided",)
+)
+
+
+def _outside_backups(snapshot: dict[str, bytes]) -> dict[str, bytes]:
+    return {name: content for name, content in snapshot.items() if BACKUP_DIRNAME not in Path(name).parts}
+
+
+@pytest.mark.parametrize(("method", "path"), _params(FILE_WRITES.keys()))
+async def test_no_write_validates_by_the_verdict_alone(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+) -> None:
+    """C-6 (#165): a write that asks ``check_config`` asks before and after, and a warning it adds undoes it.
+
+    Home Assistant answers ``"result": "valid"`` for an integration whose config
+    is broken, with the error under ``warnings`` (observed, HA 2026.11.2), so
+    the verdict-only ``core_api.check_config`` belongs to the read route
+    ``POST /v1/ha/check-config`` and no write may call it. Every write that
+    asks for the report gets a clean one first and a warning after: it must
+    refuse with 400 and leave every file outside the backups as it found it.
+    Which probes reach validation is declared (``check_config``), so a route
+    that starts or stops validating says so here.
+    """
+    probe = FILE_WRITES[(method, path)]
+    if seed := probe.get("seed"):
+        seed(config_dir)
+    reports: list[str] = []
+
+    async def _verdict_only() -> tuple[bool, str]:
+        raise AssertionError(f"{method} {path} validated by the verdict alone")
+
+    async def _report() -> core_api.ConfigReport:
+        reports.append("check_config")
+        return _CLEAN if len(reports) == 1 else _WARNED
+
+    monkeypatch.setattr(core_api, "check_config", _verdict_only)
+    monkeypatch.setattr(core_api, "check_config_report", _report)
+    before = _outside_backups(_snapshot(config_dir))
+
+    resp = await client.request(
+        method, _probe_url(probe, apply=True), **_request_kwargs(probe, auth_headers, apply=True)
+    )
+
+    assert bool(reports) == probe.get("check_config", False), (
+        f"{method} {path}: asked check_config {len(reports)} time(s); declare `check_config` to match"
+    )
+    if not reports:
+        assert resp.status < 400, await resp.text()
+        return
+    assert reports == ["check_config", "check_config"], f"{method} {path}: not checked before and after"
+    assert resp.status == 400, f"{method} {path} kept a write that added a warning: {await resp.text()}"
+    assert _outside_backups(_snapshot(config_dir)) == before, f"{method} {path}: the refused write left changes"
 
 
 # ---------------------------------------------------------------------------
@@ -707,6 +776,7 @@ SOURCES_ROUTES = _declared_sources()
 _SOURCES_READ_PROBES: dict[tuple[str, str], str] = {
     ("GET", "/v1/ref/grep"): "/v1/ref/grep?term=sensor.gone",
     ("GET", "/v1/ref/scan"): "/v1/ref/scan?target=sensor.gone",
+    ("GET", "/v1/ref/entities"): "/v1/ref/entities",
 }
 
 
@@ -736,7 +806,7 @@ def _sources_request(
         return widened["url"], {"headers": auth_headers, "json": body}
     url = _SOURCES_READ_PROBES[key]
     if value is not None:
-        url += f"&sources={value}"
+        url += ("&" if "?" in url else "?") + f"sources={value}"
     assert where == "query"
     return url, {"headers": auth_headers}
 
@@ -758,7 +828,7 @@ async def test_omitted_sources_answers_as_before_the_parameter(
     body = await resp.json()
 
     assert "searched" not in body and "unwritable" not in body, body
-    rows = body.get("hits", body.get("changes", []))
+    rows = body.get("hits", body.get("changes", body.get("entities", [])))
     assert rows, f"{method} {path}: the probe found nothing, so this case proves nothing"
     for row in rows:
         assert row["location"] == "configuration.yaml" and "source" not in row, row

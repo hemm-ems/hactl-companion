@@ -590,6 +590,7 @@ RESPONSE_PROBES: dict[tuple[str, str], tuple[Probe, ...]] = {
     ("GET", "/v1/ref/entities"): (
         Probe("/v1/ref/entities"),
         Probe("/v1/ref/entities", label="skipped", setup=_seed_ref_skipped, expect={"skipped": SKIPPED_PROBE_EXPECT}),
+        Probe(f"/v1/ref/entities?sources={ALL_SOURCES_PARAM}", label="sources", setup=_seed_ref_sources),
     ),
     ("POST", "/v1/ref/replace"): (
         Probe(

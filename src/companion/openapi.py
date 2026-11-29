@@ -29,10 +29,33 @@ _CONFIG_WRITE_SCHEMA = {
         "status": {"type": "string"},
         # dry-run returns a diff; apply returns whether validation ran and the backup name.
         "diff": {"type": "string"},
-        "validated": {"type": "boolean"},
+        "validated": {
+            "type": "boolean",
+            "description": (
+                "Apply only. True when `check_config` ran before and after the write and the write added no error "
+                "or warning line. A problem that was there before may still be there, so this does not say the "
+                "config is valid. False when the deployment has no validator (no `SUPERVISOR_TOKEN`)."
+            ),
+        },
         "backup": {"type": "string"},
     },
 }
+# `PUT /v1/config/file` validates the way `DELETE /v1/config/file` does (C-6, D-7, D-9, hactl-companion #165):
+# Home Assistant answers `"result": "valid"` for an integration whose config is broken, so the verdict alone
+# kept exactly the writes it exists to undo.
+_CONFIG_WRITE_DESC = (
+    "Writes the whole file. Dry run by default (C-4): the answer is a unified diff and nothing is written. On "
+    "apply the prior content is backed up (C-5) and Home Assistant's `check_config` runs before and after the "
+    "write. An error or warning line the write added restores the backup (400, naming the lines; a brand-new "
+    "file is removed instead), and so does a check that cannot run after the write (503); a check that cannot "
+    "run before it writes nothing (503). Warnings count because Home Assistant reports an integration's broken "
+    "config (an `input_number` without `max`) as a warning under `valid`. Lines are compared with their `line N` "
+    "and `column N` positions masked, and counted: a problem the write only moved to another line is not new, a "
+    "second copy of one is. A problem already there does not block, so a write that repairs part of a broken "
+    "config passes. While Home Assistant cannot load the config at all it reports only that error, so nothing "
+    "behind it is checked. Without a validator in the deployment (no `SUPERVISOR_TOKEN`) the write is kept "
+    "unvalidated (`validated: false`)."
+)
 # `GET /v1/config/tree` and `DELETE /v1/config/file` (hactl #201, C-18, D-7).
 # Both describe the same walk of one path, so they share the field meanings; the
 # dicts are separate so ruamel emits no anchors into the committed spec.
@@ -134,7 +157,8 @@ _CONFIG_RM_DESC = (
     "file Home Assistant loads through a plain `!include` (C-15); a directory holding any of these, more than "
     "5,000 files or 500 MB, a special file, an unreadable directory or another filesystem's mount. A path "
     "Home Assistant loads through `!include_dir_*` is validated with `check_config` before and after the move: "
-    "an error or warning line the move added moves the path back (400, naming the lines), and so does a check "
+    "an error or warning line the move added (compared as `PUT /v1/config/file` compares them) moves the path "
+    "back (400, naming the lines), and so does a check "
     "that cannot run (503; before the move, nothing moves). Warnings count because Home Assistant reports an "
     "integration's broken config as a warning under `valid`. A problem already there does not block the "
     "removal, and a path Home Assistant does not load moves without validation, so an already-broken config "
@@ -600,6 +624,7 @@ _REF_ENTITIES_SCHEMA = {
     "properties": {
         "entities": {
             "type": "array",
+            "description": "Ordered by `location`, then `path`; several tokens in one leaf keep their order.",
             "items": {
                 "type": "object",
                 "required": ["location", "path", "key", "matched_value"],
@@ -608,12 +633,23 @@ _REF_ENTITIES_SCHEMA = {
                     "path": {"type": "string"},
                     "key": {"type": "string"},
                     "matched_value": {"type": "string"},
+                    **_entry_hit_properties(),
                 },
             },
         },
+        "searched": _searched_schema(),
         "skipped": _skipped_schema(),
     },
 }
+# `ref entities` learns `sources` like `ref scan` (C-19, D-10, hactl-companion #169), so `ref validate` can
+# see the references a rename or delete leaves in ESPHome nodes and helper options. Over `entries` it reads the
+# helper domains only, as `ref grep` does: it returns every entity-shaped token it finds.
+_REF_ENTITIES_DESC = (
+    "Every entity_id-shaped token (`domain.object_id`) in every string leaf, for a caller to diff against the "
+    "live entity set. Unfiltered: a service name has the same shape, and `key` (the nearest mapping key) lets "
+    "the caller tell them apart. A leaf that embeds several tokens (a Jinja template) yields one row per token. "
+    "A file named in `skipped` contributes nothing, so a diff over a partial answer cannot certify the config."
+)
 # `ref replace` rewrites each matching scalar in place, inside the bytes the
 # scalar already occupies. When a file holds something that splice cannot carry
 # (the token split by an escaped line continuation, a replacement the scalar's
@@ -1213,6 +1249,7 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
     },
     ("PUT", "/v1/config/file"): {
         "summary": "Write a config file (dry-run or apply)",
+        "description": _CONFIG_WRITE_DESC,
         "tags": ["config"],
         "parameters": [
             {"name": "path", "in": "query", "required": True, "schema": {"type": "string"}},
@@ -1330,7 +1367,16 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
     },
     ("GET", "/v1/ref/entities"): {
         "summary": "Enumerate every entity_id-shaped reference across config files",
+        "description": _REF_ENTITIES_DESC,
         "tags": ["ref"],
+        "parameters": [
+            _sources_param(
+                " Here `entries` covers the helper domains only (`searched[].scope: helpers`), as on `ref grep`: "
+                + ", ".join(sorted(GREP_ENTRY_DOMAINS))
+                + ". This route returns every entity-shaped token it finds, and over other integrations' options "
+                "that would include fragments of credentials that happen to have the shape."
+            ),
+        ],
         "response_schema": _REF_ENTITIES_SCHEMA,
     },
     ("POST", "/v1/ref/replace"): {
