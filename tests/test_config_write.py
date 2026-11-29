@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -75,75 +75,159 @@ async def test_apply_creates_backup(client: TestClient, auth_headers: dict[str, 
     assert "Door Light Updated" in content
 
 
-async def test_apply_validation_failure_restores(
-    client: TestClient, auth_headers: dict[str, str], config_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """If config validation fails, the backup should be restored."""
+Report = core_api.ConfigReport
+CLEAN = Report(True, (), ())
+NO_MAX = "Invalid config for 'input_number' at numbers.yaml, line {n}: required key 'max' not provided"
+WARNED = Report(True, (), (NO_MAX.format(n=1),))
+INVALID = Report(False, ("Error loading /config/configuration.yaml: Unable to read file /config/x.yaml",), ())
 
-    async def _invalid() -> tuple[bool, str]:
-        return False, "Invalid config"
 
-    monkeypatch.setattr(core_api, "check_config", _invalid)
+class CheckCalls(list[str]):
+    """Each check_config call, recorded; ``answers`` are what the calls return (or raise), in order.
 
-    original_content = (config_dir / "automations.yaml").read_text()
+    The last answer repeats, so a single answer stands for every call.
+    """
 
-    resp = await client.put(
-        "/v1/config/file?path=automations.yaml&dry_run=false",
-        data=NEW_YAML_CONTENT,
+    answers: list[Any] = [CLEAN]  # noqa: RUF012 - replaced per test, never mutated
+
+
+@pytest.fixture
+def check_calls(monkeypatch: pytest.MonkeyPatch) -> CheckCalls:
+    calls = CheckCalls()
+
+    async def _report() -> core_api.ConfigReport:
+        answer = calls.answers[min(len(calls), len(calls.answers) - 1)]
+        calls.append("check_config")
+        if isinstance(answer, Exception):
+            raise answer
+        return answer  # type: ignore[no-any-return]
+
+    async def _verdict_only() -> tuple[bool, str]:
+        raise AssertionError("PUT /v1/config/file validated by the verdict alone (C-6, #165)")
+
+    monkeypatch.setattr(core_api, "check_config_report", _report)
+    monkeypatch.setattr(core_api, "check_config", _verdict_only)
+    return calls
+
+
+async def _apply(client: TestClient, auth_headers: dict[str, str], path: str, content: str) -> Any:
+    return await client.put(
+        f"/v1/config/file?path={path}&dry_run=false",
+        data=content,
         headers={**auth_headers, "Content-Type": "text/plain"},
     )
+
+
+async def test_apply_validation_failure_restores(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path, check_calls: CheckCalls
+) -> None:
+    """A write that adds an error line restores the backup."""
+    check_calls.answers = [CLEAN, INVALID]
+    original = (config_dir / "automations.yaml").read_bytes()
+
+    resp = await _apply(client, auth_headers, "automations.yaml", NEW_YAML_CONTENT)
     assert resp.status == 400
     body = await resp.text()
-    assert "Backup restored" in body
+    assert "Backup restored" in body and "Unable to read file /config/x.yaml" in body, body
+    assert (config_dir / "automations.yaml").read_bytes() == original
+    assert check_calls == ["check_config", "check_config"], "checked before the write and after it"
 
-    # Original content should be restored
-    restored_content = (config_dir / "automations.yaml").read_text()
-    assert restored_content == original_content
+
+async def test_a_warning_the_write_adds_restores_the_backup(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path, check_calls: CheckCalls
+) -> None:
+    """#165: HA answers "valid" with the breakage under warnings; the verdict alone kept this write."""
+    check_calls.answers = [CLEAN, WARNED]
+    original = (config_dir / "automations.yaml").read_bytes()
+
+    resp = await _apply(client, auth_headers, "automations.yaml", NEW_YAML_CONTENT)
+    assert resp.status == 400, await resp.text()
+    body = await resp.text()
+    assert "writing automations.yaml adds: " + NO_MAX.format(n=1) in body and "Backup restored" in body, body
+    assert (config_dir / "automations.yaml").read_bytes() == original, "the file is not byte-identical to before"
 
 
 async def test_apply_new_file_validation_failure_removes_file(
-    client: TestClient, auth_headers: dict[str, str], config_dir: Path, monkeypatch: pytest.MonkeyPatch
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path, check_calls: CheckCalls
 ) -> None:
-    """A NEW file that fails validation must be deleted — there is no backup to restore."""
-
-    async def _invalid() -> tuple[bool, str]:
-        return False, "Invalid config"
-
-    monkeypatch.setattr(core_api, "check_config", _invalid)
-
+    """A NEW file that adds a problem must be deleted — there is no backup to restore."""
+    check_calls.answers = [CLEAN, WARNED]
     target = config_dir / "brand_new.yaml"
     assert not target.exists()
 
-    resp = await client.put(
-        "/v1/config/file?path=brand_new.yaml&dry_run=false",
-        data="some_key: value\n",
-        headers={**auth_headers, "Content-Type": "text/plain"},
-    )
+    resp = await _apply(client, auth_headers, "brand_new.yaml", "some_key: value\n")
     assert resp.status == 400
-    body = await resp.text()
-    assert "New file removed" in body
+    assert "New file removed" in await resp.text()
     # The invalid new file must NOT be left on disk.
     assert not target.exists()
 
 
-async def test_apply_validation_unavailable_rolls_back(
-    client: TestClient, auth_headers: dict[str, str], config_dir: Path, monkeypatch: pytest.MonkeyPatch
+async def test_a_problem_that_was_already_there_does_not_block_the_write(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path, check_calls: CheckCalls
 ) -> None:
-    """A validator that cannot run (timeout/unreachable) must gate the write, not skip it."""
+    """An already-broken config does not block an unrelated write, invalid verdict included."""
+    for broken in (WARNED, INVALID):
+        check_calls.clear()
+        check_calls.answers = [broken]
 
-    async def _unavailable() -> tuple[bool, str]:
-        raise core_api.CoreAPIUnavailableError("timed out")
+        resp = await _apply(client, auth_headers, "automations.yaml", NEW_YAML_CONTENT)
+        assert resp.status == 200, await resp.text()
+        assert (await resp.json())["validated"] is True
+        assert "Door Light Updated" in (config_dir / "automations.yaml").read_text()
+        assert check_calls == ["check_config", "check_config"]
 
-    monkeypatch.setattr(core_api, "check_config", _unavailable)
 
+async def test_a_write_that_repairs_part_of_a_broken_config_passes(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path, check_calls: CheckCalls
+) -> None:
+    """Fixing one of two problems moves the other one's line: the same problem, so the repair is kept (D-9)."""
+    two = Report(True, (), (NO_MAX.format(n=1), NO_MAX.format(n=3)))
+    moved = Report(True, (), (NO_MAX.format(n=4),))
+    check_calls.answers = [two, moved]
+
+    resp = await _apply(client, auth_headers, "numbers.yaml", "a:\n  min: 0\n  max: 1\nb:\n  min: 0\n")
+    assert resp.status == 200, await resp.text()
+    assert (await resp.json())["validated"] is True
+
+
+async def test_a_second_copy_of_a_problem_is_new(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path, check_calls: CheckCalls
+) -> None:
+    """Two entries missing `max` differ only in their line: the count grew, so the write is undone."""
+    check_calls.answers = [WARNED, Report(True, (), (NO_MAX.format(n=1), NO_MAX.format(n=3)))]
+
+    resp = await _apply(client, auth_headers, "numbers.yaml", "a:\n  min: 0\nb:\n  min: 0\n")
+    assert resp.status == 400, await resp.text()
+    body = await resp.text()
+    # Nothing says which copy is the new one, so both are named.
+    assert NO_MAX.format(n=1) in body and NO_MAX.format(n=3) in body, body
+    assert not (config_dir / "numbers.yaml").exists()
+
+
+async def test_unavailable_validation_before_the_write_writes_nothing(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path, check_calls: CheckCalls
+) -> None:
+    check_calls.answers = [core_api.CoreAPIUnavailableError("timed out")]
+    before = (config_dir / "automations.yaml").read_bytes()
+
+    resp = await _apply(client, auth_headers, "automations.yaml", NEW_YAML_CONTENT)
+    assert resp.status == 503
+    assert "timed out" in (body := await resp.text()) and "Nothing was written" in body, body
+    assert (config_dir / "automations.yaml").read_bytes() == before
+    assert not (config_dir / ".hactl_backups").exists(), "a backup was taken for a write that never happened"
+    assert check_calls == ["check_config"]
+
+
+async def test_apply_validation_unavailable_rolls_back(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path, check_calls: CheckCalls
+) -> None:
+    """A validator that cannot run after the write (timeout/unreachable) must gate the write, not skip it."""
+    check_calls.answers = [CLEAN, core_api.CoreAPIUnavailableError("timed out")]
     original_content = (config_dir / "automations.yaml").read_text()
 
-    resp = await client.put(
-        "/v1/config/file?path=automations.yaml&dry_run=false",
-        data=NEW_YAML_CONTENT,
-        headers={**auth_headers, "Content-Type": "text/plain"},
-    )
+    resp = await _apply(client, auth_headers, "automations.yaml", NEW_YAML_CONTENT)
     assert resp.status == 503
+    assert "Backup restored" in await resp.text()
     # Write must have been rolled back — a failed check never un-gates the write.
     assert (config_dir / "automations.yaml").read_text() == original_content
 

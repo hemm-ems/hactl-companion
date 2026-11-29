@@ -24,6 +24,7 @@ from typing import Any
 from aiohttp import web
 
 from companion.refscan import (
+    EntityRef,
     ScanHit,
     SkipLog,
     replace_yaml_literal,
@@ -38,6 +39,7 @@ from companion.refsources import (
     check_sources,
     config_counter,
     scan_extra_sources,
+    scan_extra_sources_for_entities,
     unwritable_fields,
     unwritable_records,
 )
@@ -90,12 +92,12 @@ def _bump(row: SearchedSource) -> None:
     row.count += 1
 
 
-def _order(hit: ScanHit) -> tuple[str, str, str]:
+def _order(hit: ScanHit | EntityRef) -> tuple[str, str, str]:
     return (hit.location, hit.path, hit.source)
 
 
 async def get_ref_entities(request: web.Request) -> web.Response:
-    """GET /v1/ref/entities — every entity_id-shaped leaf across config files.
+    """GET /v1/ref/entities[?sources=...] — every entity_id-shaped leaf across config files.
 
     Bulk enumeration for reference validation: the caller diffs the returned
     values against the live entity set to find dangling references. Unfiltered
@@ -106,16 +108,32 @@ async def get_ref_entities(request: web.Request) -> web.Response:
     entities, so its references cannot be validated and its absence from
     ``entities`` is not evidence of anything. A caller running the diff with
     ``--exit-code`` must treat a non-empty ``skipped`` as "cannot certify".
+
+    ``sources`` adds ESPHome node configs and helper config-entry options
+    (C-19, D-10), and with it ``searched``, the scope a "no dangling
+    reference" verdict covers. Without it the answer is byte for byte the one
+    this route sent before the parameter existed.
     """
+    asked = "sources" in request.query
+    sources, problem = check_sources(request.query.get("sources"))
+    if problem is not None:
+        raise web.HTTPBadRequest(text=problem)
+
     base = request.app["config_base_path"]
     skipped = SkipLog()
-    entities = scan_yaml_for_entities(base, skipped=skipped)
+    searched = SearchedLog()
+    entities: list[EntityRef] = []
+    if SOURCE_CONFIG in sources:
+        row = config_counter(base, searched)
+        entities = scan_yaml_for_entities(base, skipped=skipped, on_read=lambda _loc: _bump(row))
+    # One (location, path) order across every source; a stable sort, so tokens in one leaf keep their order
+    # and the config half, already in this order, answers exactly as before.
+    extra = scan_extra_sources_for_entities(base, sources, skipped=skipped, searched=searched)
+    entities = sorted([*entities, *extra], key=_order)
     return web.json_response(
         {
-            "entities": [
-                {"location": ref.location, "path": ref.path, "key": ref.key, "matched_value": ref.matched_value}
-                for ref in entities
-            ],
+            "entities": [ref.wire(with_source=asked) for ref in entities],
+            **searched.fields(asked=asked),
             **skipped_fields(skipped),
         }
     )

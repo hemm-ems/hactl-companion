@@ -8,9 +8,9 @@ import errno
 import os
 import re
 import shutil
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
 
 from aiohttp import web
 from ruamel.yaml import YAML
@@ -204,6 +204,12 @@ async def put_config_file(request: web.Request) -> web.Response:
         diff_text = "".join(diff)
         return web.json_response({"status": "dry_run", "diff": diff_text})
 
+    # Checked before the write too (C-6, D-9): HA reports an integration's broken config as a warning under
+    # "valid" (observed, HA 2026.11.2), so only a before/after comparison sees what this write broke, and a
+    # problem that was already there must not block the write that repairs it. A check that cannot run here
+    # writes nothing.
+    before = await _report_before("Nothing was written.")
+
     # Back up the existing file (a brand-new file has nothing to back up — this
     # distinction drives the rollback path below).
     backup_name = make_backup(target, base=base)
@@ -213,22 +219,15 @@ async def put_config_file(request: web.Request) -> web.Response:
     # Write new content
     target.write_text(new_content, encoding="utf-8")
 
-    # Validate the now-on-disk config via the HA core API — the same path as
-    # POST /v1/ha/check-config, so the two validation routes cannot disagree.
-    outcome = await _validate_written_config()
-
-    if outcome.status == "invalid":
+    def undo() -> str:
         _rollback(target, backup_path, existed)
-        raise web.HTTPBadRequest(text=f"Config validation failed: {outcome.detail}. {_rollback_note(existed)}")
-    if outcome.status == "unavailable":
-        # A present-but-unreachable/slow validator must NOT silently un-gate the
-        # write. Roll back and surface it as a distinct, non-skipping outcome.
-        _rollback(target, backup_path, existed)
-        raise web.HTTPServiceUnavailable(
-            text=f"Config validation could not run: {outcome.detail}. {_rollback_note(existed)}"
-        )
+        return _rollback_note(existed)
 
-    response: dict[str, object] = {"status": "applied", "validated": outcome.status == "ok"}
+    # A check that cannot run after the write undoes it, as before #165: a slow or failing validator must
+    # never silently un-gate the write.
+    validated = await _validate_change(before, change=f"writing {rel_path}", undo=undo)
+
+    response: dict[str, object] = {"status": "applied", "validated": validated}
     if backup_name is not None:
         response["backup"] = backup_name
     return web.json_response(response)
@@ -244,33 +243,6 @@ def _rollback(target: Path, backup_path: Path | None, existed: bool) -> None:
 
 def _rollback_note(existed: bool) -> str:
     return "Backup restored." if existed else "New file removed."
-
-
-class _ValidationOutcome(NamedTuple):
-    status: str  # "ok" | "invalid" | "skipped" | "unavailable"
-    detail: str
-
-
-async def _validate_written_config() -> _ValidationOutcome:
-    """Validate the on-disk config via the HA core API.
-
-    Outcomes:
-      - ``ok``          — config is valid.
-      - ``invalid``     — config is invalid (``detail`` carries the errors).
-      - ``skipped``     — no validator available (SUPERVISOR_TOKEN unset, e.g. a
-                          dev/no-supervisor stack); the write is allowed through.
-      - ``unavailable`` — a validator should exist but the check could not run
-                          (core API unreachable, HTTP error, or timeout). This is
-                          deliberately distinct from ``skipped`` so a slow/failing
-                          check cannot silently un-gate the write.
-    """
-    if not os.environ.get("SUPERVISOR_TOKEN"):
-        return _ValidationOutcome("skipped", "")
-    try:
-        valid, errors = await core_api.check_config()
-    except core_api.CoreAPIUnavailableError as exc:
-        return _ValidationOutcome("unavailable", str(exc))
-    return _ValidationOutcome("ok" if valid else "invalid", "" if valid else errors)
 
 
 def _resolve_leaf(base: str, relative: str) -> tuple[Path, Path]:
@@ -383,27 +355,14 @@ async def delete_config_file(request: web.Request) -> web.Response:
     # A loaded path is checked before the move too: HA reports an integration's broken config as a
     # warning under "valid" (observed, HA 2026.11.2), so only a before/after comparison can see what
     # the removal broke, and a problem that was already there must not block the cleanup.
-    before = await _config_report() if loaded else None
-    if isinstance(before, str):
-        raise web.HTTPServiceUnavailable(text=f"Config validation could not run: {before}. Nothing was moved.")
+    before = await _report_before("Nothing was moved.") if loaded else None
 
     try:
         batch = trash.move_to_trash(root, leaf)
     except trash.RefusedError as exc:
         raise _refusal(exc) from exc
 
-    validated = False
-    if isinstance(before, core_api.ConfigReport):
-        after = await _config_report()
-        if not isinstance(after, core_api.ConfigReport):
-            note = _move_back_note(batch)
-            raise web.HTTPServiceUnavailable(text=f"Config validation could not run: {after or 'no validator'}. {note}")
-        new = sorted(after.problems() - before.problems())
-        if new:
-            note = _move_back_note(batch)
-            listed = "; ".join(new)
-            raise web.HTTPBadRequest(text=f"Config validation failed: removing {found.rel} adds: {listed}. {note}")
-        validated = True
+    validated = await _validate_change(before, change=f"removing {found.rel}", undo=lambda: _move_back_note(batch))
 
     try:
         await asyncio.to_thread(trash.write_manifest, batch, root, kind=found.kind, loaded=loaded, validated=validated)
@@ -426,8 +385,9 @@ async def delete_config_file(request: web.Request) -> web.Response:
 async def _config_report() -> core_api.ConfigReport | str | bool:
     """``check_config`` with its warnings: the report, False when no validator exists, or why it could not run.
 
-    False mirrors ``_validate_written_config``'s ``skipped`` (SUPERVISOR_TOKEN
-    unset, a dev stack); a string mirrors ``unavailable``.
+    False is a deployment without a validator (SUPERVISOR_TOKEN unset, a dev
+    stack), where a change is kept unvalidated; a string is a validator that
+    should exist and could not answer, which never un-gates a change.
     """
     if not os.environ.get("SUPERVISOR_TOKEN"):
         return False
@@ -435,6 +395,41 @@ async def _config_report() -> core_api.ConfigReport | str | bool:
         return await core_api.check_config_report()
     except core_api.CoreAPIUnavailableError as exc:
         return exc.reason
+
+
+async def _report_before(nothing_changed: str) -> core_api.ConfigReport | None:
+    """``check_config`` before a change: the report, None without a validator, 503 when it cannot run.
+
+    ``nothing_changed`` ends the 503's text ("Nothing was written.").
+    """
+    before = await _config_report()
+    if isinstance(before, str):
+        raise web.HTTPServiceUnavailable(text=f"Config validation could not run: {before}. {nothing_changed}")
+    return before if isinstance(before, core_api.ConfigReport) else None
+
+
+async def _validate_change(before: core_api.ConfigReport | None, *, change: str, undo: Callable[[], str]) -> bool:
+    """Every write C-6 validates, judged one way: ``check_config`` after the change, compared with ``before``.
+
+    The rule is D-7's, with D-9's comparison: an error or warning line the
+    change added (:meth:`core_api.ConfigReport.added_since`) undoes it (400,
+    naming the lines), and so does a check that cannot run now (503). A line
+    already there in ``before`` never blocks, so a change that repairs part of
+    a broken config is kept. ``undo`` reverts the change and returns the
+    sentence saying so. Returns ``validated``: False when ``before`` is None
+    (no validator, or a change that is not validated), True otherwise.
+    """
+    if before is None:
+        return False
+    after = await _config_report()
+    if not isinstance(after, core_api.ConfigReport):
+        note = undo()
+        raise web.HTTPServiceUnavailable(text=f"Config validation could not run: {after or 'no validator'}. {note}")
+    added = after.added_since(before)
+    if added:
+        note = undo()
+        raise web.HTTPBadRequest(text=f"Config validation failed: {change} adds: {'; '.join(added)}. {note}")
+    return True
 
 
 def _os_reason(exc: OSError) -> str:
@@ -519,28 +514,17 @@ async def post_config_trash_restore(request: web.Request) -> web.Response:
     if dry_run:
         return web.json_response({"status": "dry_run", **answer})
 
-    # As on DELETE: before and after, every error and warning line compared (D-7, D-8).
-    before = await _config_report() if loaded else None
-    if isinstance(before, str):
-        raise web.HTTPServiceUnavailable(text=f"Config validation could not run: {before}. Nothing was restored.")
+    # As on DELETE: before and after, every error and warning line compared (D-7, D-8, D-9).
+    before = await _report_before("Nothing was restored.") if loaded else None
 
     try:
         created = trash.put_back(plan)
     except trash.RefusedError as exc:
         raise _refusal(exc) from exc
 
-    validated = False
-    if isinstance(before, core_api.ConfigReport):
-        after = await _config_report()
-        if not isinstance(after, core_api.ConfigReport):
-            note = _take_back_note(plan, created)
-            raise web.HTTPServiceUnavailable(text=f"Config validation could not run: {after or 'no validator'}. {note}")
-        new = sorted(after.problems() - before.problems())
-        if new:
-            note = _take_back_note(plan, created)
-            listed = "; ".join(new)
-            raise web.HTTPBadRequest(text=f"Config validation failed: restoring {stored.rel} adds: {listed}. {note}")
-        validated = True
+    validated = await _validate_change(
+        before, change=f"restoring {stored.rel}", undo=lambda: _take_back_note(plan, created)
+    )
 
     try:
         await asyncio.to_thread(trash.close_restore, plan)

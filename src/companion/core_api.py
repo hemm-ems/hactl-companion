@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
+from collections import Counter
 from typing import Any, NamedTuple
 from urllib.parse import quote
 
@@ -222,6 +224,23 @@ async def get_states() -> list[dict[str, Any]] | None:
         return None
 
 
+#: Where a problem line says it is: ``at a.yaml, line 4:`` and ``line 13, column 16:``.
+_POSITION_RE = re.compile(r"\b(line|column) \d+")
+
+
+def problem_key(line: str) -> str:
+    """A problem line with its ``line N``/``column N`` positions masked, so a moved problem compares equal.
+
+    Observed on HA 2026.11.2 (``tests/integration/test_live.py::TestConfigWriteValidation``):
+    three comment lines written above an ``input_number`` missing ``max``
+    turn ``... at x.yaml, line 1: ...`` into ``... line 4: ...``, the same
+    problem; and two such entries in one file are two lines that differ only
+    in their line number. So the position is masked and the lines are counted
+    (:meth:`ConfigReport.added_since`), never compared as a set of texts.
+    """
+    return _POSITION_RE.sub(r"\1 N", line)
+
+
 class ConfigReport(NamedTuple):
     """What ``check_config`` said: the verdict, and every error and warning line."""
 
@@ -229,9 +248,23 @@ class ConfigReport(NamedTuple):
     errors: tuple[str, ...]
     warnings: tuple[str, ...]
 
-    def problems(self) -> frozenset[str]:
-        """Every error and warning line, for a before/after comparison."""
-        return frozenset(self.errors) | frozenset(self.warnings)
+    def lines(self) -> tuple[str, ...]:
+        """Every error and warning line, errors first."""
+        return self.errors + self.warnings
+
+    def added_since(self, before: ConfigReport) -> list[str]:
+        """The lines of this report whose problem ``before`` had fewer of: what a change added (D-7, D-9).
+
+        Each line counts under its :func:`problem_key`. A problem whose count
+        grew is new, and every line of it is returned, since nothing tells the
+        moved copy from the added one. A problem that only moved, or that was
+        there before, is not; one that went away is a repair and never blocks.
+        Sorted, without duplicates.
+        """
+        had = Counter(problem_key(line) for line in before.lines())
+        has = Counter(problem_key(line) for line in self.lines())
+        grown = {key for key, count in has.items() if count > had[key]}
+        return sorted({line for line in self.lines() if problem_key(line) in grown})
 
 
 def _lines(value: object) -> tuple[str, ...]:
@@ -247,9 +280,11 @@ async def check_config_report() -> ConfigReport:
     an integration's schema error (``input_number`` without its required
     ``max``) is a WARNING under ``"result": "valid"``, so the verdict alone
     passes a config that leaves an integration unable to set up. Only YAML-level
-    failures (a missing ``!include`` target) flip the verdict. A caller that
-    must notice what a change broke compares :meth:`ConfigReport.problems`
-    before and after instead.
+    failures (a missing ``!include`` target) flip the verdict, and then HA
+    reports that one error and no warnings at all: whatever sits behind it is
+    not checked (observed, same test class). A caller that must notice what a
+    change broke compares the reports before and after
+    (:meth:`ConfigReport.added_since`) instead.
 
     Raises CoreAPIUnavailableError when the core API itself could not be
     reached, so callers can distinguish "config is invalid" from "could not check".

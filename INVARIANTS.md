@@ -145,22 +145,38 @@ the `<trash_id>.restored.json` record.
 
 ## C-6 — Validate or roll back on applied config writes
 
-An applied `PUT /v1/config/file` runs HA `check_config`; when validation
-fails or is unavailable, the prior state is restored (a brand-new file is
-removed — there is no backup to restore).
+A write is judged by what it changed in Home Assistant's `check_config`, never
+by the verdict alone: the companion runs the check before the write and after
+it, and compares every error **and warning** line. A line the write added
+undoes it (400), and so does a check that cannot run after the write (503); a
+check that cannot run before it means nothing is written (503). Warnings count
+because Home Assistant answers `"result": "valid"` for an integration whose
+config is broken, with the error under `warnings` (observed on HA 2026.11.2,
+pinned live: an `input_number` without `max`). A line that was already there
+never blocks, so an already-broken config does not block the write that may
+repair it (D-7, the spec's §5.5 rule).
+
+The lines are compared as a count of problems with their positions masked
+(`line N`, `column N`; `core_api.problem_key`, D-9): the position is the
+entry's line, which moves when lines above it change, so a repair of one of
+two problems would otherwise read as adding the other one. The cost is stated
+in D-9: removing one problem while adding a textually identical one in the
+same file passes. While the config does not load (a missing `!include`
+target), Home Assistant reports that error only, and the warnings behind it
+are not compared because they are not reported (observed, pinned live). The
+verdict-only `core_api.check_config` serves the read route
+`POST /v1/ha/check-config` and no write; without a `SUPERVISOR_TOKEN` there is
+no check, and the answer says `validated: false`. `validated: true` means "no
+new line", not "the config is valid".
+
+An applied `PUT /v1/config/file` is validated so on every apply; the rollback
+restores the backup, and removes a brand-new file (there is no backup to
+restore).
 
 An applied `DELETE /v1/config/file` of a path Home Assistant loads through an
-`!include_dir_*` runs it before and after the move and compares every error
-**and warning** line: a line the move added moves the path back (400), and so
-does a check that cannot run (503; unavailable before the move, nothing moves).
-Warnings count because Home Assistant answers `"result": "valid"` for an
-integration whose config the removal broke, with the error under `warnings`
-(observed on HA 2026.11.2, pinned live). A line that was already there does not
-block the removal, so an already-broken config does not block the cleanup that
-may repair it (the spec's §5.5 rule, decided for `block-rm`). A path the
-include graph does not load is not validated: nothing Home Assistant reads
-changed. `PUT /v1/config/file` still judges by the verdict alone, which lets
-exactly that class through; that is a known gap, not this law's claim.
+`!include_dir_*` is validated so around the move: a line the move added moves
+the path back. A path the include graph does not load is not validated:
+nothing Home Assistant reads changed.
 
 An applied `POST /v1/config/trash/restore` is validated the same way, before
 and after the move back, when the removal was (its manifest says `validated`)
@@ -170,9 +186,22 @@ the trash (400), and so does a check that cannot run after the move (503);
 unavailable before the move, nothing is restored. The dry run never runs
 `check_config`; it reports `loaded`, whether the apply will.
 
-- Enforced by: `tests/test_config_write.py::test_apply_validation_failure_restores`,
+- Enforced by: `tests/test_invariants.py::test_no_write_validates_by_the_verdict_alone`
+  (every file-mutating route: which ones reach `check_config` is declared, each
+  asks before and after, and a warning it added refuses the write with the disk
+  unchanged), `tests/test_core_api.py::test_added_since_counts_problems_with_positions_masked`,
+  `::test_problem_key_masks_line_and_column`,
+  `tests/test_config_write.py::test_apply_validation_failure_restores`,
+  `::test_a_warning_the_write_adds_restores_the_backup`,
   `::test_apply_new_file_validation_failure_removes_file`,
+  `::test_a_problem_that_was_already_there_does_not_block_the_write`,
+  `::test_a_write_that_repairs_part_of_a_broken_config_passes`,
+  `::test_a_second_copy_of_a_problem_is_new`,
+  `::test_unavailable_validation_before_the_write_writes_nothing`,
   `::test_apply_validation_unavailable_rolls_back`,
+  `tests/integration/test_live.py::TestConfigWriteValidation` (a warning-only
+  breakage rolled back byte for byte, a repair that moves the remaining line
+  passes, a load failure hides the warnings behind it),
   `tests/test_config_rm.py::test_an_include_dir_member_that_breaks_the_config_is_moved_back`
   (a new warning, a new error, unavailable after), `::test_unavailable_validation_before_the_move_moves_nothing`,
   `::test_a_problem_that_was_already_there_does_not_block_a_loaded_removal`,
@@ -631,6 +660,15 @@ that default answer (decided 2026-11-26). An unknown, empty or blank source
 name is a 400, never a quiet config-only answer to a search the caller believes
 was wider.
 
+Every `ref` route takes `sources`: `grep`, `scan`, `entities` and `replace`.
+Which entries a route reads follows from what it sends back. `scan` and
+`replace` report only the caller's own target, so they read every entry.
+`grep` and `entities` return text they found (`entities` every entity-shaped
+token), so over `entries` they read the helper domains only and say so in
+`searched` (`scope: helpers`): another integration's options can hold a
+credential with an entity-shaped fragment (D-6, D-10). Each answer to a request
+naming `sources` carries `searched`, the scope its verdict covers.
+
 This is C-15's split, read resolves where entries are, write where one may
 go, extended past the config graph. It is a rule of its own because it governs
 a different axis: C-15 decides which config file a write may target, while
@@ -644,7 +682,11 @@ this decides whether a source may be written at all.
   `::test_a_widened_write_writes_only_config_and_reports_the_rest`;
   `tests/test_refsources.py::test_replace_reports_esphome_and_entries_as_unwritable_and_writes_neither`,
   `::test_replace_without_config_writes_nothing`,
-  `::test_omitted_sources_is_the_old_response_byte_for_byte`
+  `::test_omitted_sources_is_the_old_response_byte_for_byte`,
+  `::test_entities_over_entries_reads_helper_options_with_the_entry_identity`,
+  `::test_entities_never_return_an_entity_shaped_credential`,
+  `::test_entities_over_esphome_reads_the_node_files_only`,
+  `tests/integration/test_refsources.py::test_entities_enumerates_the_esphome_node_and_the_helper_options`
 
 ## C-20 — A restore never overwrites, and trusts nothing the trash says
 

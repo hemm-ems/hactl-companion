@@ -104,11 +104,25 @@ class ScanHit:
 
 @dataclass(frozen=True)
 class EntityRef:
-    location: str  # config-relative file, e.g. "automations.yaml"
+    location: str  # config-relative file, e.g. "automations.yaml"; "config_entry:<id>" for an entry
     path: str  # dotted/bracketed path within that file
     key: str  # nearest enclosing mapping key (e.g. "entity_id" vs "service") — lets the
     # caller tell a true entity position from a same-shaped service name
     matched_value: str  # the entity_id-shaped value found at this leaf
+    # As on ScanHit: "config" unless a caller asked for more; the entry fields for "entries" only.
+    source: str = "config"
+    entry_id: str | None = None
+    domain: str | None = None
+    title: str | None = None
+
+    def wire(self, *, with_source: bool) -> dict[str, str]:
+        """The ref on the wire; ``source`` and the entry fields only when the request named ``sources``."""
+        row = {"location": self.location, "path": self.path, "key": self.key, "matched_value": self.matched_value}
+        if with_source:
+            row["source"] = self.source
+            if self.entry_id is not None:
+                row.update(entry_id=self.entry_id, domain=self.domain or "", title=self.title or "")
+        return row
 
 
 # Why a file the config graph names was not read. A closed vocabulary, and
@@ -406,6 +420,7 @@ def scan_yaml_for_entities(
     entry_file: str = "configuration.yaml",
     *,
     skipped: SkipLog | None = None,
+    on_read: Callable[[str], None] | None = None,
 ) -> list[EntityRef]:
     """Find every entity_id-shaped string leaf across the config file graph.
 
@@ -423,14 +438,26 @@ def scan_yaml_for_entities(
     about the whole config, and a file this walk never opened cannot contribute
     a reference to it. Supply a :class:`SkipLog` and the caller learns whether
     its "no dangling references" verdict covers everything.
+
+    It walks the ``config`` source only; the other two are
+    :func:`companion.refsources.scan_extra_sources_for_entities`, over the same
+    leaves (:func:`entity_leaves`).
     """
     refs = [
-        EntityRef(location, render_path(match_path), _terminal_key(match_path), value)
-        for location, _abs_path, data in iter_config_trees(base, entry_file, skipped=skipped)
-        for match_path, value in _entity_leaves(data)
+        ref
+        for location, _abs_path, data in iter_config_trees(base, entry_file, skipped=skipped, on_read=on_read)
+        for ref in entity_refs(data, location)
     ]
     refs.sort(key=lambda r: (r.location, r.path))
     return refs
+
+
+def entity_refs(tree: Any, location: str) -> list[EntityRef]:
+    """Every entity_id-shaped token in one parsed tree, as config refs at ``location``."""
+    return [
+        EntityRef(location, render_path(match_path), _terminal_key(match_path), value)
+        for match_path, value in entity_leaves(tree)
+    ]
 
 
 def _terminal_key(path: list[Any]) -> str:
@@ -445,7 +472,7 @@ def _terminal_key(path: list[Any]) -> str:
     return ""
 
 
-def _entity_leaves(node: Any, path: tuple[Any, ...] = ()) -> list[tuple[list[Any], str]]:
+def entity_leaves(node: Any, path: tuple[Any, ...] = ()) -> list[tuple[list[Any], str]]:
     """Return (path, value) for every entity_id-shaped token found in a str leaf.
 
     A leaf that *is* an entity id (``entity_id: light.kitchen``) yields one
@@ -460,10 +487,10 @@ def _entity_leaves(node: Any, path: tuple[Any, ...] = ()) -> list[tuple[list[Any
     leaves: list[tuple[list[Any], str]] = []
     if isinstance(node, dict):
         for key, value in node.items():
-            leaves.extend(_entity_leaves(value, (*path, key)))
+            leaves.extend(entity_leaves(value, (*path, key)))
     elif isinstance(node, list):
         for index, value in enumerate(node):
-            leaves.extend(_entity_leaves(value, (*path, index)))
+            leaves.extend(entity_leaves(value, (*path, index)))
     return leaves
 
 

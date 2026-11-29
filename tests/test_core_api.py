@@ -20,6 +20,7 @@ from companion.core_api import (
     get_state,
     is_live_state,
     poll_for_entity,
+    problem_key,
 )
 
 TOKEN = "core-api-test-token"
@@ -154,8 +155,46 @@ async def test_check_config_report_keeps_the_warnings_a_valid_verdict_carries(
         "Invalid config for 'input_number' at a.yaml, line 2: required key 'max' not provided",
         "second",
     )
-    assert report.problems() == frozenset(report.warnings)
+    assert report.lines() == report.warnings
     assert (await check_config()) == (True, ""), "check_config keeps answering the verdict alone"
+
+
+_NO_MAX = "Invalid config for 'input_number' at a.yaml, line {n}: required key 'max' not provided"
+_LOAD = 'Error loading /config/configuration.yaml:   in "/config/configuration.yaml", line {n}, column 16: x'
+
+
+def test_problem_key_masks_line_and_column() -> None:
+    """The two position shapes HA 2026.11.2 printed (TestConfigWriteValidation's oracle)."""
+    assert problem_key(_NO_MAX.format(n=4)) == problem_key(_NO_MAX.format(n=1))
+    assert problem_key(_LOAD.format(n=13)) == problem_key(_LOAD.format(n=12))
+    assert "line N, column N" in problem_key(_LOAD.format(n=13))
+    assert problem_key("Integration error: x - Integration 'x' not found.") == (
+        "Integration error: x - Integration 'x' not found."
+    )
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "added"),
+    [
+        ((), (), []),
+        ((), (_NO_MAX.format(n=1),), [_NO_MAX.format(n=1)]),
+        ((_NO_MAX.format(n=1),), (_NO_MAX.format(n=4),), []),  # moved, not new
+        ((_NO_MAX.format(n=1), _NO_MAX.format(n=3)), (_NO_MAX.format(n=4),), []),  # a repair that moves the rest
+        (
+            (_NO_MAX.format(n=1),),
+            (_NO_MAX.format(n=1), _NO_MAX.format(n=3)),
+            [_NO_MAX.format(n=1), _NO_MAX.format(n=3)],
+        ),
+        (("other",), (), []),  # gone: a repair
+        (("other",), ("other", "second"), ["second"]),
+    ],
+)
+def test_added_since_counts_problems_with_positions_masked(
+    before: tuple[str, ...], after: tuple[str, ...], added: list[str]
+) -> None:
+    assert ConfigReport(True, (), after).added_since(ConfigReport(True, (), before)) == added
+    # Errors and warnings are one pool: a problem that moved between them is the same problem.
+    assert ConfigReport(False, after, ()).added_since(ConfigReport(True, (), before)) == added
 
 
 async def test_check_config_report_names_an_invalid_verdict_without_errors(

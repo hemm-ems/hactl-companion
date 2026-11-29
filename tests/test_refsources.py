@@ -98,6 +98,7 @@ def test_parse_sources_refuses(raw: str) -> None:
     [
         ("GET", "/v1/ref/grep?term=gone&sources=esphom", {}),
         ("GET", "/v1/ref/scan?target=sensor.gone&sources=", {}),
+        ("GET", "/v1/ref/entities?sources=config,esphom", {}),
         ("POST", "/v1/ref/replace", {"json": {"old": "sensor.gone", "new": "sensor.x", "sources": "nope"}}),
         ("POST", "/v1/ref/replace", {"json": {"old": "sensor.gone", "new": "sensor.x", "sources": ["config"]}}),
     ],
@@ -122,7 +123,13 @@ async def test_omitted_sources_is_the_old_response_byte_for_byte(
     grep = await _get(client, auth_headers, "/v1/ref/grep", term="sensor.gone")
     scan = await _get(client, auth_headers, "/v1/ref/scan", target="sensor.gone")
     replace = await _replace(client, auth_headers, old="sensor.gone", new="sensor.new")
+    entities = await _get(client, auth_headers, "/v1/ref/entities")
 
+    assert entities == {
+        "entities": [
+            {"location": "configuration.yaml", "path": "sensor.value", "key": "value", "matched_value": "sensor.gone"}
+        ]
+    }
     assert scan == {
         "target": "sensor.gone",
         "hits": [{"location": "configuration.yaml", "path": "sensor.value", "matched_value": "sensor.gone"}],
@@ -409,6 +416,118 @@ async def test_the_path_guard_still_refuses_storage_to_the_config_walk(
 
     assert body["hits"] == []
     assert body["skipped"] == [{"location": ".storage/core.config_entries", "reason": SKIP_UNREADABLE}]
+
+
+# ---------------------------------------------------------------------------
+# entities: the enumeration `ref validate` diffs, over every source (#169)
+# ---------------------------------------------------------------------------
+
+
+async def test_entities_sources_config_is_the_default_with_the_new_fields(
+    client: TestClient, auth_headers: dict[str, str], seeded: Path
+) -> None:
+    plain = await _get(client, auth_headers, "/v1/ref/entities")
+    named = await _get(client, auth_headers, "/v1/ref/entities", sources="config")
+
+    assert named["searched"] == [{"source": "config", "files": 1, "present": True}]
+    assert [{k: v for k, v in e.items() if k != "source"} for e in named["entities"]] == plain["entities"]
+    assert {e["source"] for e in named["entities"]} == {"config"}
+    assert "searched" not in plain, "an older companion's answer has no `searched`; the default must stay that way"
+
+
+async def test_entities_over_esphome_reads_the_node_files_only(
+    client: TestClient, auth_headers: dict[str, str], seeded: Path
+) -> None:
+    body = await _get(client, auth_headers, "/v1/ref/entities", sources="esphome")
+
+    rows = {(e["location"], e["path"], e["key"], e["matched_value"]) for e in body["entities"]}
+    assert ("esphome/probe_node.yaml", "sensor[0].entity_id", "entity_id", "sensor.gone") in rows
+    # A `homeassistant.action` call names a service, the shape `key` tells apart, as in the config half.
+    assert ("esphome/probe_node.yaml", "on_boot[0].homeassistant.action.action", "action", "light.turn_on") in rows
+    assert {e["source"] for e in body["entities"]} == {"esphome"}
+    assert not {e["location"] for e in body["entities"] if ".esphome" in e["location"] or "secrets" in e["location"]}
+    assert "sensor.gone_secret_wifi" not in json.dumps(body), "secrets.yaml was read"
+    assert body["searched"] == [{"source": "esphome", "files": 3, "present": True}]
+    assert "skipped" not in body
+
+
+async def test_entities_over_entries_reads_helper_options_with_the_entry_identity(
+    client: TestClient, auth_headers: dict[str, str], seeded: Path
+) -> None:
+    body = await _get(client, auth_headers, "/v1/ref/entities", sources="entries")
+
+    assert body["entities"] == [
+        {
+            "location": "config_entry:01GROUPENTRY",
+            "path": "options.entities[0]",
+            "key": "entities",
+            "matched_value": "sensor.gone",
+            "source": "entries",
+            "entry_id": "01GROUPENTRY",
+            "domain": "group",
+            "title": "Probe group",
+        },
+        {
+            "location": "config_entry:01GROUPENTRY",
+            "path": "options.entities[1]",
+            "key": "entities",
+            "matched_value": "sensor.other",
+            "source": "entries",
+            "entry_id": "01GROUPENTRY",
+            "domain": "group",
+            "title": "Probe group",
+        },
+        {
+            # A template helper's Jinja: one row per embedded token.
+            "location": "config_entry:01TEMPLATEENTRY",
+            "path": "options.state",
+            "key": "state",
+            "matched_value": "sensor.gone",
+            "source": "entries",
+            "entry_id": "01TEMPLATEENTRY",
+            "domain": "template",
+            "title": "Probe template",
+        },
+    ]
+    helper_count = sum(1 for e in ENTRIES if e["domain"] in GREP_ENTRY_DOMAINS)
+    assert body["searched"] == [{"source": "entries", "entries": helper_count, "present": True, "scope": "helpers"}]
+
+
+async def test_entities_never_return_an_entity_shaped_credential(
+    client: TestClient, auth_headers: dict[str, str], seeded: Path
+) -> None:
+    """D-10: entities sends back what it found, so a non-helper's options are never read, nor any data."""
+    shaped = "my.secret_pw"
+    seed_config_entries(
+        seeded,
+        [*ENTRIES, {**ENTRIES[2], "entry_id": "01MQTTENTRY", "domain": "mqtt", "options": {"password": shaped}}],
+    )
+
+    resp = await client.get("/v1/ref/entities", params={"sources": ALL}, headers=auth_headers)
+    assert resp.status == 200, await resp.text()
+    text = await resp.text()
+    for secret in (shaped, DATA_SECRET, SUBENTRY_SECRET, OPTION_API_KEY, "01MQTTENTRY", "01CLOUDENTRY"):
+        assert secret not in text, f"{secret!r} reached the response"
+
+
+async def test_entities_with_every_source_orders_one_list(
+    client: TestClient, auth_headers: dict[str, str], seeded: Path
+) -> None:
+    body = await _get(client, auth_headers, "/v1/ref/entities", sources=ALL)
+
+    keys = [(e["location"], e["path"]) for e in body["entities"]]
+    assert keys == sorted(keys)
+    assert {e["source"] for e in body["entities"]} == {"config", "esphome", "entries"}
+    assert [row["source"] for row in body["searched"]] == ["config", "esphome", "entries"]
+
+
+async def test_entities_without_config_walks_no_config_file(
+    client: TestClient, auth_headers: dict[str, str], seeded: Path
+) -> None:
+    body = await _get(client, auth_headers, "/v1/ref/entities", sources="esphome,entries")
+
+    assert {e["source"] for e in body["entities"]} == {"esphome", "entries"}
+    assert [row["source"] for row in body["searched"]] == ["esphome", "entries"]
 
 
 # ---------------------------------------------------------------------------
