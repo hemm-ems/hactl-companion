@@ -66,6 +66,8 @@ class RefusedError(Exception):
     def __init__(self, message: str, status: int = 409) -> None:
         super().__init__(message)
         self.status = status
+        # The answer reads this, never ``str(exc)``: a message this module wrote, not a traceback.
+        self.reason = message
 
 
 def refusal_reason(rel: str) -> str | None:

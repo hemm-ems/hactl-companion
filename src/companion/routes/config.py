@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import errno
 import os
 import re
 import shutil
@@ -301,7 +302,7 @@ def _survey_or_refuse(root: Path, leaf: Path) -> trash.Survey:
     try:
         return trash.survey(root, leaf)
     except trash.RefusedError as exc:
-        raise web.HTTPConflict(text=str(exc)) from exc
+        raise web.HTTPConflict(text=exc.reason) from exc
 
 
 async def get_config_tree(request: web.Request) -> web.Response:
@@ -335,7 +336,7 @@ def _plan_removal(root: Path, leaf: Path) -> tuple[trash.Survey, bool]:
     try:
         graph = load_graph(root)
     except GraphUnreadableError as exc:
-        raise web.HTTPConflict(text=str(exc)) from exc
+        raise web.HTTPConflict(text=exc.reason) from exc
     hit = graph.plain_under(str(leaf))
     if hit is not None:
         target, includer = hit
@@ -353,8 +354,8 @@ def _plan_removal(root: Path, leaf: Path) -> tuple[trash.Survey, bool]:
 
 def _refusal(exc: trash.RefusedError) -> web.HTTPException:
     if exc.status == 503:
-        return web.HTTPServiceUnavailable(text=str(exc))
-    return web.HTTPConflict(text=str(exc))
+        return web.HTTPServiceUnavailable(text=exc.reason)
+    return web.HTTPConflict(text=exc.reason)
 
 
 async def delete_config_file(request: web.Request) -> web.Response:
@@ -405,7 +406,7 @@ async def delete_config_file(request: web.Request) -> web.Response:
     except OSError as exc:
         rel = os.path.relpath(batch.directory, root)
         raise web.HTTPInternalServerError(
-            text=f"{found.rel} was moved to {rel}, but its manifest could not be written ({exc})"
+            text=f"{found.rel} was moved to {rel}, but its manifest could not be written ({_os_reason(exc)})"
         ) from exc
     return web.json_response(
         {
@@ -429,7 +430,13 @@ async def _config_report() -> core_api.ConfigReport | str | bool:
     try:
         return await core_api.check_config_report()
     except core_api.CoreAPIUnavailableError as exc:
-        return str(exc)
+        return exc.reason
+
+
+def _os_reason(exc: OSError) -> str:
+    """An OSError as ``ENOSPC: No space left on device``: its code and text, not its repr."""
+    name = errno.errorcode.get(exc.errno or 0, "OSError")
+    return f"{name}: {exc.strerror}" if exc.strerror else name
 
 
 def _move_back_note(batch: trash.Batch) -> str:
@@ -438,7 +445,7 @@ def _move_back_note(batch: trash.Batch) -> str:
         trash.move_back(batch)
     except OSError as exc:
         raise web.HTTPInternalServerError(
-            text=f"Config validation failed after the move, and moving it back failed too ({exc}); "
+            text=f"Config validation failed after the move, and moving it back failed too ({_os_reason(exc)}); "
             f"the path is in {batch.directory}"
         ) from exc
     return "Moved back; nothing is in the trash."

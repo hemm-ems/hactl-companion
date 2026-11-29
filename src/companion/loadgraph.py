@@ -46,6 +46,11 @@ _ROOT_INCLUDER = "Home Assistant"
 class GraphUnreadableError(Exception):
     """``configuration.yaml`` cannot be read, so which files it loads is unknown."""
 
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        # The answer reads this, never ``str(exc)``: a message this module wrote, not a traceback.
+        self.reason = message
+
 
 @dataclass
 class LoadGraph:

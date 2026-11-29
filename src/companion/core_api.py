@@ -29,6 +29,10 @@ _EXCERPT_CHARS = 200
 class CoreAPIUnavailableError(Exception):
     """The HA core API could not be reached (transport failure, not a result)."""
 
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.reason = message
+
 
 class ServiceResult(NamedTuple):
     """Outcome of a core-API service call, plus *why* when it failed.
