@@ -79,6 +79,24 @@ caller-supplied config path (`routes/config.py`, `wiring.py`, `surgical.py`,
   `::test_skipped_files_are_named_and_the_walk_goes_on` (an `!include` of
   `secrets.yaml` is never searched, and is named in `skipped`)
 
+Amended 2026-11-29 (hactl #199): `companion/refsources.py` is a third fixed-key
+in-service reader of `.storage`, of exactly one file, `core.config_entries`, and
+of exactly one part of each entry in it: `options` plus the identity fields
+`entry_id`, `domain` and `title`. An entry's `data` (the integration's
+credentials) and its `subentries` (whose `data` can hold a credential of its own,
+e.g. teslemetry's gateway password) are never copied out of the parsed
+document, so no term, pattern or target can reach them. Like the other two
+readers it stays outside the path guard because no caller supplies the path;
+an `!include` of the same file through the config walk is still refused. The
+ESPHome source walks `esphome/` with the same exclusions as every directory
+include: dot-directories (the `.esphome/` build cache) and `secrets.yaml` are
+never opened.
+
+- Enforced by: `tests/test_refsources.py::test_entry_data_and_subentries_are_never_returned`,
+  `::test_the_path_guard_still_refuses_storage_to_the_config_walk`,
+  `::test_build_cache_and_secrets_are_never_opened`,
+  `::test_esphome_symlinked_out_of_the_config_dir_is_refused`
+
 ## C-4 — Dry-run is the default wherever it is offered
 
 Every endpoint that declares a `dry_run` parameter (query or request body)
@@ -478,6 +496,41 @@ key material.
   and flat setup snippets × intact, stripped, spaces, CRLF, NBSP+BOM),
   `::TestValidateRefusesNonWireGuard`, and
   `tests/test_wg_supervisor.py::TestReconcileReadsThePasteAsWgQuickWill`
+
+## C-19 — A search widened past the config graph never widens the write
+
+`sources` lets the `ref` routes search two places the `!include` graph does not
+reach: ESPHome node configs (`esphome`) and config-entry options (`entries`).
+Neither is ever written. An ESPHome edit changes nothing until the node is
+recompiled and flashed. HA owns `.storage` in memory and overwrites the file,
+so the only write path for an option is the integration's options flow. A write
+route that searches them reports each hit there in `unwritable`, with the
+rewrite it would have made and the reason, and writes the `config` half only.
+A dry run reports exactly what the apply will. A client that promises a
+complete rename has to refuse while `unwritable` is non-empty, because the old
+id is still live in those places.
+
+The default is part of the rule. A request that does not name `sources` is
+answered byte for byte as before the parameter existed, with neither new
+fields nor new hits, because hactl's policy enforcement computes verdicts from
+that default answer (decided 2026-11-26). An unknown, empty or blank source
+name is a 400, never a quiet config-only answer to a search the caller believes
+was wider.
+
+This is C-15's split, read resolves where entries are, write where one may
+go, extended past the config graph. It is a rule of its own because it governs
+a different axis: C-15 decides which config file a write may target, while
+this decides whether a source may be written at all.
+
+- Enforced by: `tests/test_invariants.py::test_every_sources_route_is_swept`
+  (the canary: every route declaring `sources` defaults to `config` and is in
+  the sweeps; a file writer declaring it needs a `widened` probe),
+  `::test_omitted_sources_answers_as_before_the_parameter`,
+  `::test_an_unknown_source_is_refused`,
+  `::test_a_widened_write_writes_only_config_and_reports_the_rest`;
+  `tests/test_refsources.py::test_replace_reports_esphome_and_entries_as_unwritable_and_writes_neither`,
+  `::test_replace_without_config_writes_nothing`,
+  `::test_omitted_sources_is_the_old_response_byte_for_byte`
 
 ---
 

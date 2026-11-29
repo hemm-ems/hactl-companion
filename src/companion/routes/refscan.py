@@ -19,15 +19,27 @@ references", "renamed everywhere" — certifies over a half it never saw.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from aiohttp import web
 
 from companion.refscan import (
+    ScanHit,
     SkipLog,
     replace_yaml_literal,
     scan_yaml_for_entities,
     scan_yaml_for_literal,
     skipped_fields,
+)
+from companion.refsources import (
+    SOURCE_CONFIG,
+    SearchedLog,
+    SearchedSource,
+    check_sources,
+    config_counter,
+    scan_extra_sources,
+    unwritable_fields,
+    unwritable_records,
 )
 
 
@@ -39,26 +51,47 @@ class RouteDef:
 
 
 async def get_ref_scan(request: web.Request) -> web.Response:
-    """GET /v1/ref/scan?target=... — every literal reference to ``target``.
+    """GET /v1/ref/scan?target=...[&sources=...] — every literal reference to ``target``.
 
     ``skipped`` (present only when non-empty) names the config files the walk
     could not read: an empty ``hits`` list over such a config means "not found
-    in what I read", not "not referenced anywhere".
+    in what I read", not "not referenced anywhere". ``searched`` names the
+    sources the answer covers; without ``sources`` that is ``config`` alone.
     """
     target = request.query.get("target", "")
     if not target:
         raise web.HTTPBadRequest(text="Missing target parameter")
+    asked = "sources" in request.query
+    sources, problem = check_sources(request.query.get("sources"))
+    if problem is not None:
+        raise web.HTTPBadRequest(text=problem)
 
     base = request.app["config_base_path"]
     skipped = SkipLog()
-    hits = scan_yaml_for_literal(base, target, skipped=skipped)
+    searched = SearchedLog()
+    hits: list[ScanHit] = []
+    if SOURCE_CONFIG in sources:
+        row = config_counter(base, searched)
+        hits = scan_yaml_for_literal(base, target, skipped=skipped, on_read=lambda _loc: _bump(row))
+    # One (location, path) order across every source, as grep answers. The config half arrives
+    # sorted by exactly that key already, so the default answer's order is unchanged.
+    hits = sorted([*hits, *scan_extra_sources(base, target, sources, skipped=skipped, searched=searched)], key=_order)
     return web.json_response(
         {
             "target": target,
-            "hits": [{"location": hit.location, "path": hit.path, "matched_value": hit.matched_value} for hit in hits],
+            "hits": [hit.wire(with_source=asked) for hit in hits],
+            **searched.fields(asked=asked),
             **skipped_fields(skipped),
         }
     )
+
+
+def _bump(row: SearchedSource) -> None:
+    row.count += 1
+
+
+def _order(hit: ScanHit) -> tuple[str, str, str]:
+    return (hit.location, hit.path, hit.source)
 
 
 async def get_ref_entities(request: web.Request) -> web.Response:
@@ -89,7 +122,7 @@ async def get_ref_entities(request: web.Request) -> web.Response:
 
 
 async def post_ref_replace(request: web.Request) -> web.Response:
-    """POST /v1/ref/replace {old,new,dry_run} — rewrite a literal across config files.
+    """POST /v1/ref/replace {old,new,dry_run,sources} — rewrite a literal across config files.
 
     ``dry_run`` defaults to true (report only). With ``dry_run=false`` the literal
     is rewritten in every owning file. Both modes return the same ``changes`` list.
@@ -98,6 +131,10 @@ async def post_ref_replace(request: web.Request) -> web.Response:
     visible: a file the walk could not read is never rewritten, so it keeps the
     old value while ``status: applied`` and a non-empty ``changes`` list say the
     rename went through. The change list alone cannot express that.
+
+    ``sources`` widens what is *searched*, never what is written (C-19): a hit in
+    ``esphome`` or ``entries`` is reported in ``unwritable`` and left alone, so a
+    caller can refuse a rename that would leave it behind.
     """
     try:
         body = await request.json()
@@ -113,14 +150,29 @@ async def post_ref_replace(request: web.Request) -> web.Response:
     if not isinstance(new, str) or not new:
         raise web.HTTPBadRequest(text="Missing 'new' string")
     dry_run = bool(body.get("dry_run", True))
+    raw_sources = body.get("sources")
+    if raw_sources is not None and not isinstance(raw_sources, str):
+        raise web.HTTPBadRequest(text="'sources' must be a comma-separated string, e.g. \"config,esphome\"")
+    sources, problem = check_sources(raw_sources)
+    if problem is not None:
+        raise web.HTTPBadRequest(text=problem)
 
     base = request.app["config_base_path"]
     skipped = SkipLog()
-    changes = replace_yaml_literal(base, old, new, dry_run=dry_run, skipped=skipped)
+    searched = SearchedLog()
+    changes: list[dict[str, Any]] = []
+    if SOURCE_CONFIG in sources:
+        row = config_counter(base, searched)
+        changes = replace_yaml_literal(
+            base, old, new, dry_run=dry_run, skipped=skipped, on_read=lambda _loc: _bump(row)
+        )
+    unwritable = unwritable_records(scan_extra_sources(base, old, sources, skipped=skipped, searched=searched), new)
     return web.json_response(
         {
             "status": "dry_run" if dry_run else "applied",
             "changes": changes,
+            **searched.fields(asked=raw_sources is not None),
+            **unwritable_fields(unwritable),
             **skipped_fields(skipped),
         }
     )

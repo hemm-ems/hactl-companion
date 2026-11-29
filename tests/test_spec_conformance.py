@@ -59,6 +59,7 @@ from companion.routes import (
     wiring,
 )
 from tests.conftest import FIXTURES_DIR
+from tests.refsources_fixture import seed_all as seed_ref_sources
 from tests.related_fixture import SOURCE_ENTITY_ID, seed_related_fixture
 from tests.storage_fixture import seed_storage_helpers
 
@@ -203,6 +204,21 @@ def _seed_ref_split_token(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> 
     in the text.
     """
     (config_dir / "configuration.yaml").write_text('sensor:\n  value: "sensor.go\\\n    ne"\n', encoding="utf-8")
+
+
+def _seed_ref_sources(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``sensor.gone`` in all three search sources (hactl #199).
+
+    ``source``, ``searched`` (with ``files``, ``entries`` and ``scope``), the entry
+    identity fields and ``ref replace``'s ``unwritable`` exist only when a request
+    names ``sources`` and a hit lands outside the ``!include`` graph, so without
+    this probe the spec→producer direction could not see them.
+    """
+    seed_ref_sources(config_dir)
+
+
+#: Every source, as a request names them.
+ALL_SOURCES_PARAM = "config,esphome,entries"
 
 
 def _seed_storage_helpers(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -472,6 +488,7 @@ RESPONSE_PROBES: dict[tuple[str, str], tuple[Probe, ...]] = {
             setup=_seed_ref_skipped,
             expect={"skipped": SKIPPED_PROBE_EXPECT},
         ),
+        Probe(f"/v1/ref/grep?term=sensor.gone&sources={ALL_SOURCES_PARAM}", label="sources", setup=_seed_ref_sources),
     ),
     # Second probe on each ref route: `skipped[]` is emitted only when the walk
     # could not read the whole config graph, and all three routes must report it.
@@ -483,6 +500,7 @@ RESPONSE_PROBES: dict[tuple[str, str], tuple[Probe, ...]] = {
             setup=_seed_ref_skipped,
             expect={"skipped": SKIPPED_PROBE_EXPECT},
         ),
+        Probe(f"/v1/ref/scan?target=sensor.gone&sources={ALL_SOURCES_PARAM}", label="sources", setup=_seed_ref_sources),
     ),
     ("GET", "/v1/ref/entities"): (
         Probe("/v1/ref/entities"),
@@ -518,6 +536,12 @@ RESPONSE_PROBES: dict[tuple[str, str], tuple[Probe, ...]] = {
                     }
                 ]
             },
+        ),
+        Probe(
+            "/v1/ref/replace",
+            label="sources",
+            setup=_seed_ref_sources,
+            json_body={"old": "sensor.gone", "new": "sensor.new", "dry_run": True, "sources": ALL_SOURCES_PARAM},
         ),
     ),
     ("GET", "/v1/config/templates"): (Probe("/v1/config/templates"),),

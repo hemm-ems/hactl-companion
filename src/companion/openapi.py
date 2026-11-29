@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from companion import __version__
+from companion.refsources import GREP_ENTRY_DOMAINS
 
 # Response schemas for each endpoint group
 _HEALTH_SCHEMA = {"type": "object", "properties": {"status": {"type": "string"}, "version": {"type": "string"}}}
@@ -126,6 +127,92 @@ def _skipped_schema() -> dict[str, Any]:
     }
 
 
+# hactl #199: `sources` lets a ref request search two places the `!include`
+# graph never reaches. Opt-in, because hactl's policy enforcement asks `ref grep`
+# whether an edit reaches an automation (hactl D-186) and a default that grew
+# would shift its verdicts (decided 2026-11-26). Neither extra source is ever
+# written (C-19); `ref replace` reports their hits as `unwritable`. Factories,
+# not constants, for the anchor/alias reason above.
+_SOURCES_PARAM_DESC = (
+    "Comma-separated search sources. `config` (the default, and the whole answer when this is omitted): "
+    "`configuration.yaml` and every file it `!include`s. `esphome`: every `*.yaml` under `esphome/`, "
+    "recursively, skipping dot-directories (`.esphome/`) and `secrets.yaml`; parsed with merge keys "
+    "(`<<: !include ...`) as ordinary keys and tagged values (`!lambda`, `!secret`, `!extend`, "
+    "`!include {file, vars}`) as their text, so a file is unparseable only on a real syntax error, and then "
+    "named in `skipped`. An id built from a `${substitution}` cannot be found. `entries`: the `options` of "
+    "Home Assistant's config entries (`.storage/core.config_entries`), where every UI-created helper keeps its "
+    "source entities; an entry's `data` and its subentries hold credentials and are never read. "
+    "Entry hits are located as `config_entry:<entry_id>` with a path under `options`. "
+    "An unknown name, an empty value or an empty item is a 400."
+)
+_SOURCE_ENUM = ["config", "esphome", "entries"]
+_HIT_SOURCE_DESC = (
+    "The search source this hit came from: `config`, `esphome` or `entries`. Present whenever the request names "
+    "`sources` (even `sources=config`), absent otherwise, so a request without it is answered byte for byte as "
+    "before the parameter existed."
+)
+_ENTRY_ID_DESC = "`entries` hits only: the config entry's id (the part after `config_entry:` in `location`)."
+_ENTRY_DOMAIN_DESC = "`entries` hits only: the entry's integration domain, e.g. `group`, `template`."
+_ENTRY_TITLE_DESC = "`entries` hits only: the entry's title, as HA shows it."
+
+
+def _sources_param(extra: str = "") -> dict[str, Any]:
+    return {
+        "name": "sources",
+        "in": "query",
+        "required": False,
+        "schema": {"type": "string", "default": "config"},
+        "description": _SOURCES_PARAM_DESC + extra,
+    }
+
+
+def _entry_hit_properties() -> dict[str, Any]:
+    return {
+        "source": {"type": "string", "enum": list(_SOURCE_ENUM), "description": _HIT_SOURCE_DESC},
+        "entry_id": {"type": "string", "description": _ENTRY_ID_DESC},
+        "domain": {"type": "string", "description": _ENTRY_DOMAIN_DESC},
+        "title": {"type": "string", "description": _ENTRY_TITLE_DESC},
+    }
+
+
+def _searched_schema() -> dict[str, Any]:
+    return {
+        "type": "array",
+        "description": (
+            "One row per source this request covered, in the order `config`, `esphome`, `entries`. A miss is a "
+            "statement about these sources only. Present whenever the request names `sources` (even "
+            "`sources=config`), absent otherwise."
+        ),
+        "items": {
+            "type": "object",
+            "required": ["source", "present"],
+            "properties": {
+                "source": {"type": "string", "enum": list(_SOURCE_ENUM)},
+                "files": {
+                    "type": "integer",
+                    "description": "`config` and `esphome`: files read (files named in `skipped` are not counted).",
+                },
+                "entries": {"type": "integer", "description": "`entries`: config entries whose options were read."},
+                "present": {
+                    "type": "boolean",
+                    "description": (
+                        "False when the source does not exist on this instance (no `esphome/` directory, no "
+                        "`.storage/core.config_entries`); its count is then 0 and that is not an error."
+                    ),
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["all", "helpers"],
+                    "description": (
+                        "`entries` only. `all`: every config entry. `helpers`: only the helper domains `ref grep` "
+                        "searches (see its `sources` parameter)."
+                    ),
+                },
+            },
+        },
+    }
+
+
 # `ref grep` is the substring/regex sibling of `ref scan` (hactl #115, D-48..D-50
 # in hactl's docs/decisions.md). Its own route rather than a mode on `ref scan`,
 # so no substring matcher is ever one parameter away from `ref replace`'s write.
@@ -182,6 +269,7 @@ _REF_GREP_SCHEMA = {
                         "type": "string",
                         "description": "The whole string that matched: the leaf's value, or the key.",
                     },
+                    **_entry_hit_properties(),
                 },
             },
         },
@@ -189,23 +277,29 @@ _REF_GREP_SCHEMA = {
         "truncated": {"type": "boolean", "description": "True when `hits` holds fewer than `total`."},
         "sources": {
             "type": "array",
-            "description": "One row per file with at least one hit, counted before the cap, ordered by `location`.",
+            "description": (
+                "One row per file (or config entry) with at least one hit, counted before the cap, ordered by "
+                "`location`. Not the `sources` request parameter: that names search sources, these rows count hits."
+            ),
             "items": {
                 "type": "object",
                 "required": ["location", "key_hits", "value_hits"],
                 "properties": {
                     "location": {"type": "string"},
+                    "source": {"type": "string", "enum": list(_SOURCE_ENUM), "description": _HIT_SOURCE_DESC},
                     "key_hits": {"type": "integer"},
                     "value_hits": {"type": "integer"},
                 },
             },
         },
+        "searched": _searched_schema(),
         "skipped": _skipped_schema(),
     },
 }
 _REF_GREP_DESC = (
     "Read-only search for a term across the config file graph: `configuration.yaml` and every file it "
-    "`!include`s, the same walk as `/v1/ref/scan`. Unlike `ref scan` this is substring, not whole token, "
+    "`!include`s, the same walk as `/v1/ref/scan`; with `sources`, also ESPHome node configs and helper "
+    "config-entry options. Unlike `ref scan` this is substring, not whole token, "
     "and it searches mapping keys as well as string leaves. There is no write counterpart; a rename is "
     "`/v1/ref/replace`, on an exact id. "
     "Default: `term` is a literal substring, compared after lowercasing both sides one code point at a "
@@ -235,9 +329,11 @@ _REF_SCAN_SCHEMA = {
                     "location": {"type": "string"},
                     "path": {"type": "string"},
                     "matched_value": {"type": "string"},
+                    **_entry_hit_properties(),
                 },
             },
         },
+        "searched": _searched_schema(),
         "skipped": _skipped_schema(),
     },
 }
@@ -293,6 +389,38 @@ _REF_REPLACE_SCHEMA = {
                 },
             },
         },
+        "searched": _searched_schema(),
+        "unwritable": {
+            "type": "array",
+            "description": (
+                "Occurrences of `old` this request searched and will never write (C-19): hits in `esphome` "
+                "(the node has to be recompiled and flashed) and in `entries` (HA owns `.storage`; the only write "
+                "path is the integration's options flow). Reported in a dry run and on apply alike, and never "
+                "rewritten. A client that promises a complete rename must refuse while this is non-empty. "
+                "Present only when non-empty."
+            ),
+            "items": {
+                "type": "object",
+                "required": ["source", "location", "path", "before", "after", "reason"],
+                "properties": {
+                    "source": {"type": "string", "enum": ["esphome", "entries"]},
+                    "location": {"type": "string"},
+                    "path": {"type": "string"},
+                    "before": {"type": "string"},
+                    "after": {"type": "string", "description": "What a complete rename would have written."},
+                    "reason": {
+                        "type": "string",
+                        "description": (
+                            "Why this was not written, for a human: `esphome (reflash needed)` or "
+                            "`config entry <entry_id> (use the options flow)`."
+                        ),
+                    },
+                    "entry_id": {"type": "string", "description": _ENTRY_ID_DESC},
+                    "domain": {"type": "string", "description": _ENTRY_DOMAIN_DESC},
+                    "title": {"type": "string", "description": _ENTRY_TITLE_DESC},
+                },
+            },
+        },
         "skipped": _skipped_schema(),
     },
 }
@@ -306,6 +434,15 @@ _REF_REPLACE_BODY = {
                     "old": {"type": "string"},
                     "new": {"type": "string"},
                     "dry_run": {"type": "boolean", "default": True},
+                    "sources": {
+                        "type": "string",
+                        "default": "config",
+                        "description": (
+                            _SOURCES_PARAM_DESC
+                            + " Only `config` is ever written; `esphome` and `entries` hits are reported in "
+                            "`unwritable`. Without `config` nothing is written at all."
+                        ),
+                    },
                 },
             },
         },
@@ -846,6 +983,7 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
         "tags": ["ref"],
         "parameters": [
             {"name": "target", "in": "query", "required": True, "schema": {"type": "string"}},
+            _sources_param(" `entries` covers every config entry: a hit reports only `target` back."),
         ],
         "response_schema": _REF_SCAN_SCHEMA,
     },
@@ -875,6 +1013,12 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
                 "schema": {"type": "boolean", "default": False},
                 "description": "Compare as written instead of after lowercasing.",
             },
+            _sources_param(
+                " Here `entries` covers the helper domains only (`searched[].scope: helpers`): "
+                + ", ".join(sorted(GREP_ENTRY_DOMAINS))
+                + ". Those flows keep the whole user input in `options` and ask for no credential; this route "
+                "returns the matching text and accepts a regex, and other integrations keep API keys in options."
+            ),
         ],
         "response_schema": _REF_GREP_SCHEMA,
     },
@@ -890,7 +1034,9 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
             "the `!include` graph. Only the bytes of each matching scalar change: its quotes, block style, "
             "escapes and every other line of the file stay exactly as they were. The rewritten file is "
             "re-parsed and compared against the intended result before it is written; where they disagree "
-            "the file is re-serialized whole instead, and each of its changes carries `reformatted: true`."
+            "the file is re-serialized whole instead, and each of its changes carries `reformatted: true`. "
+            "`sources` widens the search, never the write: `old` found in an ESPHome node or a config entry's "
+            "options is listed in `unwritable` and left as it is (C-19)."
         ),
         "tags": ["ref"],
         "requestBody": _REF_REPLACE_BODY,

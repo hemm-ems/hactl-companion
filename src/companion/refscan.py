@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import re
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -77,9 +77,29 @@ _ESCAPED_NEWLINE_RE = re.compile(r"\\\r?\n")
 
 @dataclass(frozen=True)
 class ScanHit:
-    location: str  # config-relative file, e.g. "automations.yaml"
+    location: str  # config-relative file, e.g. "automations.yaml"; "config_entry:<id>" for an entry
     path: str  # dotted/bracketed path within that file, e.g. "[3].trigger[0].entity_id"
     matched_value: str
+    # Which search source the hit came from (companion.refsources): "config"
+    # unless a caller asked for more. The entry fields are set for "entries" only.
+    source: str = "config"
+    entry_id: str | None = None
+    domain: str | None = None
+    title: str | None = None
+
+    def entry_fields(self) -> dict[str, str]:
+        """``entry_id``/``domain``/``title`` for an entries hit; nothing for a file hit."""
+        if self.entry_id is None:
+            return {}
+        return {"entry_id": self.entry_id, "domain": self.domain or "", "title": self.title or ""}
+
+    def wire(self, *, with_source: bool) -> dict[str, str]:
+        """The hit on the wire; ``source`` and the entry fields only when the request named ``sources``."""
+        row = {"location": self.location, "path": self.path, "matched_value": self.matched_value}
+        if with_source:
+            row["source"] = self.source
+            row.update(self.entry_fields())
+        return row
 
 
 @dataclass(frozen=True)
@@ -239,6 +259,7 @@ def iter_config_trees(
     *,
     contains: str | None = None,
     skipped: SkipLog | None = None,
+    on_read: Callable[[str], None] | None = None,
 ) -> Iterator[tuple[str, Path, Any]]:
     """Yield ``(location, absolute path, parsed tree)`` for every reachable config file.
 
@@ -269,6 +290,10 @@ def iter_config_trees(
     ``skipped``: it was read, proven incapable of holding the target or of
     extending the graph, and dropped on the evidence — nothing about the answer
     is partial because of it.
+
+    ``on_read`` is called with the location of every file the walk read, the
+    prefiltered ones included, so a caller can say how many files its answer
+    covers (``searched``).
     """
     base_path = Path(base).resolve()
     resolver = YamlResolver(base_path)
@@ -291,11 +316,15 @@ def iter_config_trees(
         seen.add(str(abs_path))
 
         if contains is not None and not _may_contain(abs_path, contains):
+            if on_read is not None:
+                on_read(location)
             continue
 
         data = _load_or_skip(resolver, rel, location, skipped)
         if data is _UNREAD:
             continue
+        if on_read is not None:
+            on_read(location)
 
         yield location, abs_path, data
 
@@ -346,6 +375,7 @@ def scan_yaml_for_literal(
     entry_file: str = "configuration.yaml",
     *,
     skipped: SkipLog | None = None,
+    on_read: Callable[[str], None] | None = None,
 ) -> list[ScanHit]:
     """Find every string leaf containing ``target`` as a whole token, across the config file graph.
 
@@ -362,7 +392,9 @@ def scan_yaml_for_literal(
     """
     hits = [
         ScanHit(location, path, target)
-        for location, _abs_path, data in iter_config_trees(base, entry_file, contains=target, skipped=skipped)
+        for location, _abs_path, data in iter_config_trees(
+            base, entry_file, contains=target, skipped=skipped, on_read=on_read
+        )
         for path in scan_tree_for_literal(data, target)
     ]
     hits.sort(key=lambda h: (h.location, h.path))
@@ -443,6 +475,7 @@ def replace_yaml_literal(
     *,
     dry_run: bool,
     skipped: SkipLog | None = None,
+    on_read: Callable[[str], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Rewrite every whole-token occurrence of ``target`` to ``replacement``, per file.
 
@@ -476,6 +509,10 @@ def replace_yaml_literal(
     rename reported as done while an unread file quietly keeps the old id leaves
     a dangling pointer behind a success message. The change list says what *was*
     rewritten; ``skipped`` is the only thing that can say the rename was partial.
+
+    It walks the ``config`` source only, whatever a caller searched. ESPHome
+    nodes and config-entry options are never written here (C-19); the route
+    reports their hits as ``unwritable`` beside this change list.
     """
     base_path = Path(base).resolve()
     resolver = YamlResolver(base_path)
@@ -502,6 +539,8 @@ def replace_yaml_literal(
         data = _load_or_skip(resolver, rel, location, skipped)
         if data is _UNREAD:
             continue
+        if on_read is not None:
+            on_read(location)
 
         match_paths = _replace_tree(data, pattern, replacement)
         if match_paths:
