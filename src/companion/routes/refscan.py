@@ -75,6 +75,8 @@ async def get_ref_scan(request: web.Request) -> web.Response:
     if SOURCE_CONFIG in sources:
         row = config_counter(base, searched)
         hits = scan_yaml_for_literal(base, target, skipped=skipped, on_read=lambda _loc: _bump(row))
+    # One (location, path) order across every source, as grep answers. The config half arrives
+    # sorted by exactly that key already, so the default answer's order is unchanged.
     hits = sorted([*hits, *scan_extra_sources(base, target, sources, skipped=skipped, searched=searched)], key=_order)
     return web.json_response(
         {
