@@ -145,26 +145,34 @@ class SourcesError(ValueError):
     """A ``sources`` value this service does not know; the message is the 400 text."""
 
 
-def parse_sources(raw: str | None) -> tuple[str, ...]:
-    """The sources a request names, in :data:`ALL_SOURCES` order, duplicates folded.
+def check_sources(raw: str | None) -> tuple[tuple[str, ...], str | None]:
+    """The sources a request names, in :data:`ALL_SOURCES` order, duplicates folded,
+    or ``((), reason)`` when the value is refused.
 
     ``None`` (the parameter was not sent) is :data:`DEFAULT_SOURCES`. An empty
     value, an empty item, or a name outside :data:`ALL_SOURCES` is refused: a
     misspelt ``esphom`` answered as a config-only search would be read as
-    "searched ESPHome, found nothing".
+    "searched ESPHome, found nothing". The reason is returned, not raised, so a
+    route answers its own text and never an exception's.
     """
     if raw is None:
-        return DEFAULT_SOURCES
+        return DEFAULT_SOURCES, None
     names = [part.strip() for part in raw.split(",")]
     valid = ", ".join(ALL_SOURCES)
     if not any(names) or "" in names:
-        msg = f"sources must be a comma-separated list of {valid}; got {raw!r}"
-        raise SourcesError(msg)
+        return (), f"sources must be a comma-separated list of {valid}; got {raw!r}"
     unknown = sorted({name for name in names if name not in ALL_SOURCES})
     if unknown:
-        msg = f"unknown source(s) {', '.join(unknown)}: valid sources are {valid}"
-        raise SourcesError(msg)
-    return tuple(source for source in ALL_SOURCES if source in names)
+        return (), f"unknown source(s) {', '.join(unknown)}: valid sources are {valid}"
+    return tuple(source for source in ALL_SOURCES if source in names), None
+
+
+def parse_sources(raw: str | None) -> tuple[str, ...]:
+    """:func:`check_sources`, raising :class:`SourcesError` on a refused value."""
+    sources, problem = check_sources(raw)
+    if problem is not None:
+        raise SourcesError(problem)
+    return sources
 
 
 # ---------------------------------------------------------------------------

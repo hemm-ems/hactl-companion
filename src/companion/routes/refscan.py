@@ -35,9 +35,8 @@ from companion.refsources import (
     SOURCE_CONFIG,
     SearchedLog,
     SearchedSource,
-    SourcesError,
+    check_sources,
     config_counter,
-    parse_sources,
     scan_extra_sources,
     unwritable_fields,
     unwritable_records,
@@ -63,10 +62,9 @@ async def get_ref_scan(request: web.Request) -> web.Response:
     if not target:
         raise web.HTTPBadRequest(text="Missing target parameter")
     asked = "sources" in request.query
-    try:
-        sources = parse_sources(request.query.get("sources"))
-    except SourcesError as exc:
-        raise web.HTTPBadRequest(text=str(exc)) from exc
+    sources, problem = check_sources(request.query.get("sources"))
+    if problem is not None:
+        raise web.HTTPBadRequest(text=problem)
 
     base = request.app["config_base_path"]
     skipped = SkipLog()
@@ -155,10 +153,9 @@ async def post_ref_replace(request: web.Request) -> web.Response:
     raw_sources = body.get("sources")
     if raw_sources is not None and not isinstance(raw_sources, str):
         raise web.HTTPBadRequest(text="'sources' must be a comma-separated string, e.g. \"config,esphome\"")
-    try:
-        sources = parse_sources(raw_sources)
-    except SourcesError as exc:
-        raise web.HTTPBadRequest(text=str(exc)) from exc
+    sources, problem = check_sources(raw_sources)
+    if problem is not None:
+        raise web.HTTPBadRequest(text=problem)
 
     base = request.app["config_base_path"]
     skipped = SkipLog()

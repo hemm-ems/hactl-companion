@@ -18,7 +18,7 @@ from aiohttp import web
 from companion.params import parse_bool_param
 from companion.refgrep import GrepHit, GrepRequestError, grep_config
 from companion.refscan import SkipLog, skipped_fields
-from companion.refsources import SearchedLog, SourcesError, parse_sources
+from companion.refsources import SearchedLog, check_sources
 
 
 @dataclass
@@ -39,10 +39,9 @@ async def get_ref_grep(request: web.Request) -> web.Response:
     regex = parse_bool_param(request, "regex", default=False)
     case_sensitive = parse_bool_param(request, "case_sensitive", default=False)
     asked = "sources" in request.query
-    try:
-        sources = parse_sources(request.query.get("sources"))
-    except SourcesError as exc:
-        raise web.HTTPBadRequest(text=str(exc)) from exc
+    sources, problem = check_sources(request.query.get("sources"))
+    if problem is not None:
+        raise web.HTTPBadRequest(text=problem)
 
     base = request.app["config_base_path"]
     skipped = SkipLog()
