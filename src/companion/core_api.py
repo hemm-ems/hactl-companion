@@ -29,6 +29,10 @@ _EXCERPT_CHARS = 200
 class CoreAPIUnavailableError(Exception):
     """The HA core API could not be reached (transport failure, not a result)."""
 
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.reason = message
+
 
 class ServiceResult(NamedTuple):
     """Outcome of a core-API service call, plus *why* when it failed.
@@ -218,13 +222,48 @@ async def get_states() -> list[dict[str, Any]] | None:
         return None
 
 
-async def check_config() -> tuple[bool, str]:
-    """Validate HA core configuration via POST /config/core/check_config.
+class ConfigReport(NamedTuple):
+    """What ``check_config`` said: the verdict, and every error and warning line."""
 
-    Returns (valid, errors) when the check completed. Raises
-    CoreAPIUnavailableError when the core API itself could not be reached,
-    so callers can distinguish "config is invalid" from "could not check".
+    valid: bool
+    errors: tuple[str, ...]
+    warnings: tuple[str, ...]
+
+    def problems(self) -> frozenset[str]:
+        """Every error and warning line, for a before/after comparison."""
+        return frozenset(self.errors) | frozenset(self.warnings)
+
+
+def _lines(value: object) -> tuple[str, ...]:
+    if not value:
+        return ()
+    return tuple(line.strip() for line in str(value).splitlines() if line.strip())
+
+
+async def check_config_report() -> ConfigReport:
+    """Validate HA core configuration via POST /config/core/check_config, warnings included.
+
+    Observed on HA 2026.11.2 (``tests/integration/test_live.py::TestConfigRm``):
+    an integration's schema error (``input_number`` without its required
+    ``max``) is a WARNING under ``"result": "valid"``, so the verdict alone
+    passes a config that leaves an integration unable to set up. Only YAML-level
+    failures (a missing ``!include`` target) flip the verdict. A caller that
+    must notice what a change broke compares :meth:`ConfigReport.problems`
+    before and after instead.
+
+    Raises CoreAPIUnavailableError when the core API itself could not be
+    reached, so callers can distinguish "config is invalid" from "could not check".
     """
+    result = await _post_check_config()
+    valid = result.get("result") == "valid"
+    errors = _lines(result.get("errors"))
+    if not valid and not errors:
+        errors = ("unknown error",)
+    return ConfigReport(valid, errors, _lines(result.get("warnings")))
+
+
+async def _post_check_config() -> dict[str, Any]:
+    """The raw answer of POST /config/core/check_config; CoreAPIUnavailableError when it cannot be had."""
     token = os.environ.get("SUPERVISOR_TOKEN", "")
     if not token:
         raise CoreAPIUnavailableError("SUPERVISOR_TOKEN not set")
@@ -242,7 +281,17 @@ async def check_config() -> tuple[bool, str]:
             result = await resp.json()
     except (aiohttp.ClientError, TimeoutError, OSError) as exc:
         raise CoreAPIUnavailableError(str(exc)) from exc
+    return result if isinstance(result, dict) else {}
 
+
+async def check_config() -> tuple[bool, str]:
+    """Validate HA core configuration: ``(valid, errors)``. The verdict only; warnings are not consulted.
+
+    Returns (valid, errors) when the check completed. Raises
+    CoreAPIUnavailableError when the core API itself could not be reached,
+    so callers can distinguish "config is invalid" from "could not check".
+    """
+    result = await _post_check_config()
     if result.get("result") == "valid":
         return True, ""
     return False, str(result.get("errors", "unknown error"))

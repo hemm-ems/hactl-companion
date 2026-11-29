@@ -71,6 +71,39 @@ def confine(base: str | Path, target: str | Path) -> Path:
     return Path(full)
 
 
+def confine_leaf(base: str | Path, target: str | Path) -> Path:
+    """``target`` with its PARENT's symlinks resolved and its leaf left as named.
+
+    :func:`confine` resolves the whole path, which is right for a read and wrong
+    for a move: ``rm link.yaml`` (``link.yaml`` → ``configuration.yaml``) would
+    check, and move, ``configuration.yaml``. Here the parent is resolved and
+    confined exactly as :func:`confine` does it, and the leaf is joined back on
+    by name, so the caller ``lstat``-s and moves the entry the request named, a
+    symlink as the link itself.
+
+    Refused (``ValueError``): an empty path, the base itself (``.``), anything
+    that normalizes to a parent of the base. The returned path is always strictly
+    below the base. The checks are the ``startswith``-on-the-normalized-variable
+    shape CodeQL models as a sanitizer, so a caller touches the disk with the
+    *returned* path.
+    """
+    msg = f"Path traversal not allowed: {target}"
+    rel = os.path.normpath(str(target))
+    if rel in (".", "") or rel == os.pardir or rel.startswith(os.pardir + os.sep) or os.path.isabs(rel):
+        raise ValueError(msg)
+    parent_rel, name = os.path.split(rel)
+    root = os.path.realpath(base)
+    parent = os.path.realpath(os.path.join(root, parent_rel))
+    if not parent.startswith(root):
+        raise ValueError(msg)
+    if parent != root and not parent.startswith(root + os.sep):
+        raise ValueError(msg)
+    full = os.path.normpath(os.path.join(parent, name))
+    if not full.startswith(root + os.sep):
+        raise ValueError(msg)
+    return Path(full)
+
+
 def is_denied(name: str) -> bool:
     """True if the bare filename ``name`` is on the file deny list (case-insensitive).
 

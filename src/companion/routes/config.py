@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import difflib
+import errno
 import os
 import re
 import shutil
@@ -13,10 +15,11 @@ from typing import NamedTuple
 from aiohttp import web
 from ruamel.yaml import YAML
 
-from companion import core_api
+from companion import core_api, trash
 from companion.backups import backup_dir, make_backup
+from companion.loadgraph import GraphUnreadableError, load_graph
 from companion.params import parse_bool_param
-from companion.pathguard import confine, is_denied, is_denied_path
+from companion.pathguard import confine, confine_leaf, is_denied, is_denied_path
 from companion.yaml_resolver import YamlResolver
 
 yaml = YAML()
@@ -270,9 +273,189 @@ async def _validate_written_config() -> _ValidationOutcome:
     return _ValidationOutcome("ok" if valid else "invalid", "" if valid else errors)
 
 
+def _resolve_leaf(base: str, relative: str) -> tuple[Path, Path]:
+    """``(config root, leaf)`` for a path to describe or move, the leaf never followed.
+
+    :func:`_resolve_config_path` resolves the whole path, which for a move would
+    check, and move, a symlink's target (``rm link.yaml`` taking
+    ``configuration.yaml``). Here the parent is confined and the leaf is
+    ``lstat``-ed as named (:func:`pathguard.confine_leaf`). The path guard
+    applies as on every route (C-3): 403, before anything is read.
+    """
+    if not relative:
+        raise web.HTTPBadRequest(text="Missing path parameter")
+    root = Path(base).resolve()
+    try:
+        leaf = confine_leaf(root, relative)
+    except ValueError:
+        raise web.HTTPBadRequest(
+            text=f"{relative!r} is not a path inside the config directory (and never the directory itself)"
+        ) from None
+    if is_denied_path(leaf, root):
+        raise web.HTTPForbidden(text=f"Access to {relative} is denied")
+    if not os.path.lexists(leaf):
+        raise web.HTTPNotFound(text=f"Not found: {relative}")
+    return root, leaf
+
+
+def _survey_or_refuse(root: Path, leaf: Path) -> trash.Survey:
+    try:
+        return trash.survey(root, leaf)
+    except trash.RefusedError as exc:
+        raise web.HTTPConflict(text=exc.reason) from exc
+
+
+async def get_config_tree(request: web.Request) -> web.Response:
+    """GET /v1/config/tree?path=... — describe one path: entries, bytes, the first 20 paths."""
+    root, leaf = _resolve_leaf(request.app["config_base_path"], request.query.get("path", ""))
+    found = await asyncio.to_thread(_survey_or_refuse, root, leaf)
+    return web.json_response(
+        {
+            "path": found.rel,
+            "kind": found.kind,
+            "files": found.files,
+            "bytes": found.bytes,
+            "paths": found.sample(),
+            "truncated": found.files > len(found.sample()),
+            "over_cap": found.over_cap,
+        }
+    )
+
+
+def _plan_removal(root: Path, leaf: Path) -> tuple[trash.Survey, bool]:
+    """Every check a removal makes, in the dry run and the apply alike: the survey and ``loaded``.
+
+    Raises the HTTP refusal; returns only for a path that may be moved.
+    """
+    found = _survey_or_refuse(root, leaf)
+    try:
+        trash.check_movable(found)
+        trash.check_same_filesystem(root, leaf)
+    except trash.RefusedError as exc:
+        raise _refusal(exc) from exc
+    try:
+        graph = load_graph(root)
+    except GraphUnreadableError as exc:
+        raise web.HTTPConflict(text=exc.reason) from exc
+    hit = graph.plain_under(str(leaf))
+    if hit is not None:
+        target, includer = hit
+        named = os.path.relpath(target, root)
+        inside = "" if named == found.rel else f"{found.rel} holds {named}, which "
+        subject = inside or f"{found.rel} "
+        raise web.HTTPConflict(
+            text=(
+                f"{subject}is loaded by Home Assistant through a plain !include in {includer}; removing it "
+                f"would make the config fail to load. Remove the !include first."
+            )
+        )
+    return found, graph.loads_under(str(leaf))
+
+
+def _refusal(exc: trash.RefusedError) -> web.HTTPException:
+    if exc.status == 503:
+        return web.HTTPServiceUnavailable(text=exc.reason)
+    return web.HTTPConflict(text=exc.reason)
+
+
+async def delete_config_file(request: web.Request) -> web.Response:
+    """DELETE /v1/config/file?path=...&dry_run=true|false — move a path into the trash (C-18)."""
+    root, leaf = _resolve_leaf(request.app["config_base_path"], request.query.get("path", ""))
+    dry_run = parse_bool_param(request, "dry_run", default=True)
+    # The walk and the include graph read the disk; up to the cap, off the event loop.
+    found, loaded = await asyncio.to_thread(_plan_removal, root, leaf)
+    moved = sorted(entry.rel for entry in found.entries)
+    answer: dict[str, object] = {
+        "path": found.rel,
+        "kind": found.kind,
+        "files": found.files,
+        "bytes": found.bytes,
+        "moved": moved,
+        "loaded": loaded,
+    }
+    if dry_run:
+        return web.json_response({"status": "dry_run", **answer})
+
+    # A loaded path is checked before the move too: HA reports an integration's broken config as a
+    # warning under "valid" (observed, HA 2026.11.2), so only a before/after comparison can see what
+    # the removal broke, and a problem that was already there must not block the cleanup.
+    before = await _config_report() if loaded else None
+    if isinstance(before, str):
+        raise web.HTTPServiceUnavailable(text=f"Config validation could not run: {before}. Nothing was moved.")
+
+    try:
+        batch = trash.move_to_trash(root, leaf)
+    except trash.RefusedError as exc:
+        raise _refusal(exc) from exc
+
+    validated = False
+    if isinstance(before, core_api.ConfigReport):
+        after = await _config_report()
+        if not isinstance(after, core_api.ConfigReport):
+            note = _move_back_note(batch)
+            raise web.HTTPServiceUnavailable(text=f"Config validation could not run: {after or 'no validator'}. {note}")
+        new = sorted(after.problems() - before.problems())
+        if new:
+            note = _move_back_note(batch)
+            listed = "; ".join(new)
+            raise web.HTTPBadRequest(text=f"Config validation failed: removing {found.rel} adds: {listed}. {note}")
+        validated = True
+
+    try:
+        await asyncio.to_thread(trash.write_manifest, batch, root, kind=found.kind, loaded=loaded, validated=validated)
+    except OSError as exc:
+        rel = os.path.relpath(batch.directory, root)
+        raise web.HTTPInternalServerError(
+            text=f"{found.rel} was moved to {rel}, but its manifest could not be written ({_os_reason(exc)})"
+        ) from exc
+    return web.json_response(
+        {
+            "status": "moved",
+            **answer,
+            "validated": validated,
+            "trash_id": batch.trash_id,
+            "trash": os.path.relpath(batch.directory, root),
+        }
+    )
+
+
+async def _config_report() -> core_api.ConfigReport | str | bool:
+    """``check_config`` with its warnings: the report, False when no validator exists, or why it could not run.
+
+    False mirrors ``_validate_written_config``'s ``skipped`` (SUPERVISOR_TOKEN
+    unset, a dev stack); a string mirrors ``unavailable``.
+    """
+    if not os.environ.get("SUPERVISOR_TOKEN"):
+        return False
+    try:
+        return await core_api.check_config_report()
+    except core_api.CoreAPIUnavailableError as exc:
+        return exc.reason
+
+
+def _os_reason(exc: OSError) -> str:
+    """An OSError as ``ENOSPC: No space left on device``: its code and text, not its repr."""
+    name = errno.errorcode.get(exc.errno or 0, "OSError")
+    return f"{name}: {exc.strerror}" if exc.strerror else name
+
+
+def _move_back_note(batch: trash.Batch) -> str:
+    """Undo a validated move that failed; a move back that fails too is a 500 naming the batch."""
+    try:
+        trash.move_back(batch)
+    except OSError as exc:
+        raise web.HTTPInternalServerError(
+            text=f"Config validation failed after the move, and moving it back failed too ({_os_reason(exc)}); "
+            f"the path is in {batch.directory}"
+        ) from exc
+    return "Moved back; nothing is in the trash."
+
+
 routes: list[RouteDef] = [
     RouteDef("GET", "/v1/config/files", get_config_files),
     RouteDef("GET", "/v1/config/file", get_config_file),
     RouteDef("GET", "/v1/config/block", get_config_block),
     RouteDef("PUT", "/v1/config/file", put_config_file),
+    RouteDef("DELETE", "/v1/config/file", delete_config_file),
+    RouteDef("GET", "/v1/config/tree", get_config_tree),
 ]

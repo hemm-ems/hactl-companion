@@ -79,6 +79,17 @@ caller-supplied config path (`routes/config.py`, `wiring.py`, `surgical.py`,
   `::test_skipped_files_are_named_and_the_walk_goes_on` (an `!include` of
   `secrets.yaml` is never searched, and is named in `skipped`)
 
+Amended 2026-11-29 (hactl #201): a route that moves a path resolves only its
+parent (`pathguard.confine_leaf`), so the guard is applied to the entry the
+request names, never to a symlink's target; a parent symlinked out of the base
+is still 400, into `.storage` still 403. A directory being moved is walked
+whole, and `secrets.yaml` or `.storage` anywhere inside refuses the move (C-18).
+
+- Enforced by: `tests/test_pathguard.py::test_confine_leaf_*`,
+  `tests/test_config_rm.py::test_a_parent_symlinked_out_of_the_config_dir_is_400`,
+  `::test_a_parent_symlinked_into_storage_is_403`,
+  `::test_a_directory_holding_a_refused_path_is_refused_whole`
+
 Amended 2026-11-29 (hactl #199): `companion/refsources.py` is a third fixed-key
 in-service reader of `.storage`, of exactly one file, `core.config_entries`, and
 of exactly one part of each entry in it: `options` plus the identity fields
@@ -101,10 +112,10 @@ never opened.
 
 Every endpoint that declares a `dry_run` parameter (query or request body)
 defaults it to `true` in the spec **and** in the handler: a request that
-omits `dry_run` must not modify any file on disk. Scope note: only the
-update endpoints (`PUT` on file/template/script/automation) and
-`POST /v1/ref/replace` offer dry-run; creates and deletes apply immediately
-and are covered by C-5.
+omits `dry_run` must not modify any file on disk. Scope note: the update
+endpoints (`PUT` on file/template/script/automation), `POST /v1/ref/replace`
+and `DELETE /v1/config/file` (a path removal, C-18) offer dry-run; creates and
+entry deletes apply immediately and are covered by C-5.
 
 - Enforced by: `tests/test_invariants.py::test_every_declared_dry_run_defaults_true`
   (spec), `::test_omitted_dry_run_never_touches_disk` (behavior),
@@ -116,8 +127,15 @@ Any applied change to a pre-existing config file first copies the prior
 content into `.hactl_backups/` next to the file (bounded retention, see
 `companion/backups.py`).
 
+A removed path's backup is the trash (C-18): the same bytes at the same
+relative path in `.hactl_backups/trash/<trash_id>/`, outside the rotation, so
+no later backup can push it out. A second copy would double the disk a removal
+uses, for content that already sits, unchanged, where it can be moved back
+from.
+
 - Enforced by: `tests/test_invariants.py::test_applied_write_backs_up_every_modified_file`
-  (all file-mutating routes), `tests/test_config_write.py::test_apply_creates_backup`
+  (all file-mutating routes: a modified file has its backup, a removed one its
+  trash copy), `tests/test_config_write.py::test_apply_creates_backup`
 
 ## C-6 — Validate or roll back on applied config writes
 
@@ -125,9 +143,28 @@ An applied `PUT /v1/config/file` runs HA `check_config`; when validation
 fails or is unavailable, the prior state is restored (a brand-new file is
 removed — there is no backup to restore).
 
+An applied `DELETE /v1/config/file` of a path Home Assistant loads through an
+`!include_dir_*` runs it before and after the move and compares every error
+**and warning** line: a line the move added moves the path back (400), and so
+does a check that cannot run (503; unavailable before the move, nothing moves).
+Warnings count because Home Assistant answers `"result": "valid"` for an
+integration whose config the removal broke, with the error under `warnings`
+(observed on HA 2026.11.2, pinned live). A line that was already there does not
+block the removal, so an already-broken config does not block the cleanup that
+may repair it (the spec's §5.5 rule, decided for `block-rm`). A path the
+include graph does not load is not validated: nothing Home Assistant reads
+changed. `PUT /v1/config/file` still judges by the verdict alone, which lets
+exactly that class through; that is a known gap, not this law's claim.
+
 - Enforced by: `tests/test_config_write.py::test_apply_validation_failure_restores`,
   `::test_apply_new_file_validation_failure_removes_file`,
-  `::test_apply_validation_unavailable_rolls_back`
+  `::test_apply_validation_unavailable_rolls_back`,
+  `tests/test_config_rm.py::test_an_include_dir_member_that_breaks_the_config_is_moved_back`
+  (a new warning, a new error, unavailable after), `::test_unavailable_validation_before_the_move_moves_nothing`,
+  `::test_a_problem_that_was_already_there_does_not_block_a_loaded_removal`,
+  `::test_an_unloaded_tree_lands_in_the_trash_with_a_manifest` (no `check_config` call),
+  `tests/integration/test_live.py::TestConfigRm::test_check_config_reports_a_broken_integration_as_a_warning_under_valid`,
+  `::test_config_rm_of_a_breaking_package_member_is_moved_back`
 
 ## C-7 — The spec is generated and complete
 
@@ -496,6 +533,59 @@ key material.
   and flat setup snippets × intact, stripped, spaces, CRLF, NBSP+BOM),
   `::TestValidateRefusesNonWireGuard`, and
   `tests/test_wg_supervisor.py::TestReconcileReadsThePasteAsWgQuickWill`
+
+## C-18 — A delete moves, never unlinks
+
+A route that removes a file or directory from `/config` (`DELETE
+/v1/config/file`) moves it, with one `os.rename`, to
+`.hactl_backups/trash/<trash_id>/<original relpath>`, and writes
+`.hactl_backups/trash/<trash_id>.manifest.json` listing every moved entry with
+its size and sha256 (a symlink with its target text). No route calls an
+unlink-family function on a path outside `.hactl_backups`, and inside the trash
+the only removal is `rmdir`, which cannot take a non-empty directory: it clears
+the empty scaffolding of a move that was refused or moved back.
+
+A rename is atomic on one filesystem and impossible across two. There it fails
+with `EXDEV`, and the route answers 409 with nothing moved. The same holds for
+every other `OSError` (a busy, read-only or unpermitted path). A
+copy-then-unlink fallback is absent by design: it is the only way a move could
+lose data halfway, and it is what `shutil.move` does silently. A mount inside a
+directory being moved is refused before anything moves, for the same reason,
+and so is a trash on another device than the path (asked of `st_dev` up front,
+so the dry run refuses where the apply would). Observed on the integration rig
+(2026-11-29): `/config` and `/config/.hactl_backups` are one device and a
+moved file keeps its inode. The real add-on maps `homeassistant_config` as one
+bind mount (`config.yaml`), which is read from the source, not observed; the
+code does not depend on the answer, since it refuses `EXDEV` either way.
+
+The path is resolved with its PARENT confined and its leaf not followed
+(`pathguard.confine_leaf`): `rm link.yaml` moves the link, never
+`configuration.yaml`; a symlink inside a moved tree moves as the link. Refused,
+in the dry run and the apply alike: everything C-3 denies; any `.hactl_backups`
+directory (backups and trash); at the config root, Home Assistant's own files
+(`configuration.yaml`, `automations.yaml`, `scripts.yaml`, `scenes.yaml`,
+`home-assistant_v2.db*`, `home-assistant.log*`, `.HA_VERSION`) and directories
+(`deps/`, `hactl/`, and `custom_components/`, `www/`, `blueprints/` until a
+reference check exists); a directory holding any refused path; a plain
+`!include` target, or a directory holding one (C-15's write half: Home
+Assistant fails to load without it); a directory over 5,000 files or 500 MB
+(`trash.MAX_FILES`, `MAX_BYTES`). A member of an `!include_dir_*` tree is
+loaded but optional, so its removal is validated (C-6). A path the include
+graph does not load moves without validation, so an already-broken config does
+not block unrelated cleanup (C-6 says how a loaded one is validated).
+
+- Enforced by: `tests/test_invariants.py::test_every_delete_declares_what_it_removes`
+  (the canary: a DELETE declares `removes_path` or is a `surgical` entry
+  delete), `::test_an_applied_write_never_unlinks_what_it_did_not_create` (over
+  every file writer: nothing pre-existing vanishes except into the trash,
+  byte-identical, and no unlink-family call outside the backups; for a removal,
+  the manifest lists exactly what moved), `::test_a_refused_rename_moves_nothing_and_copies_nothing`
+  (`EXDEV` and `EBUSY`: 409, disk unchanged, no copy call);
+  `tests/test_config_rm.py` (traversal, symlinks, the refuse list, the include
+  graph, the cap, the failed rename); `tests/integration/test_live.py::test_config_rm_*`
+  (one device and the inode kept, a missing `!include` target invalid per
+  `check_config`, a breaking `packages/` member moved back, an unloaded tree in
+  the trash with its manifest)
 
 ## C-19 — A search widened past the config graph never widens the write
 

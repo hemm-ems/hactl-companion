@@ -33,6 +33,113 @@ _CONFIG_WRITE_SCHEMA = {
         "backup": {"type": "string"},
     },
 }
+# `GET /v1/config/tree` and `DELETE /v1/config/file` (hactl #201, C-18, D-7).
+# Both describe the same walk of one path, so they share the field meanings; the
+# dicts are separate so ruamel emits no anchors into the committed spec.
+_TREE_KIND_DESC = (
+    "`file`, `dir` or `symlink`. A symlink is described, and moved, as the link itself: it is never "
+    "followed, so a link to `configuration.yaml` names the link and never the file it points to."
+)
+_TREE_FILES_DESC = (
+    "Regular files and symlinks in the path (a file or symlink counts itself). Directories are not "
+    "counted. With `over_cap`, a lower bound."
+)
+_TREE_BYTES_DESC = (
+    "Their sizes summed (a symlink counts its own size, not its target's). With `over_cap`, a lower bound."
+)
+_CONFIG_TREE_SCHEMA = {
+    "type": "object",
+    "required": ["path", "kind", "files", "bytes", "paths", "truncated", "over_cap"],
+    "properties": {
+        "path": {"type": "string", "description": "The path, relative to the config directory."},
+        "kind": {"type": "string", "enum": ["file", "dir", "symlink"], "description": _TREE_KIND_DESC},
+        "files": {"type": "integer", "description": _TREE_FILES_DESC},
+        "bytes": {"type": "integer", "description": _TREE_BYTES_DESC},
+        "paths": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "The first 20 of those entries, config-relative, in walk order (each directory's files sorted)."
+            ),
+        },
+        "truncated": {"type": "boolean", "description": "True when `paths` shows fewer entries than `files` counts."},
+        "over_cap": {
+            "type": "boolean",
+            "description": (
+                "True when the walk stopped at the removal cap (more than 5,000 files or 500 MB): "
+                "`DELETE /v1/config/file` refuses this path."
+            ),
+        },
+    },
+}
+_CONFIG_RM_SCHEMA = {
+    "type": "object",
+    "required": ["status", "path", "kind", "files", "bytes", "moved", "loaded"],
+    "properties": {
+        "status": {"type": "string", "enum": ["dry_run", "moved"]},
+        "path": {"type": "string", "description": "The path, relative to the config directory."},
+        "kind": {"type": "string", "enum": ["file", "dir", "symlink"], "description": _TREE_KIND_DESC},
+        "files": {"type": "integer", "description": "How many entries move (regular files and symlinks)."},
+        "bytes": {"type": "integer", "description": "Their sizes summed."},
+        "moved": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "Every entry that moves (dry run: would move), config-relative, sorted. The same list in the "
+                "dry run as on apply."
+            ),
+        },
+        "loaded": {
+            "type": "boolean",
+            "description": (
+                "True when Home Assistant loads something in this path through an `!include_dir_*` tree, so the "
+                "apply runs `check_config` before and after the move and moves the path back when the move adds "
+                "an error or warning line, or when the check cannot run. False: Home Assistant does not load it, "
+                "and the move is not validated."
+            ),
+        },
+        "validated": {
+            "type": "boolean",
+            "description": (
+                "Apply only: true when `check_config` ran before and after the move and the move added no error "
+                "or warning line (one already there does not count). False when it did not run (`loaded` false, "
+                "or no validator in this deployment). A failed check never reaches this field: the path is moved "
+                "back and the answer is a 400 naming the new lines, or a 503 when the check could not run."
+            ),
+        },
+        "trash_id": {
+            "type": "string",
+            "description": "Apply only: the trash batch, a UTC timestamp (`20261129T143012Z`, `-2` on a collision).",
+        },
+        "trash": {
+            "type": "string",
+            "description": (
+                "Apply only: the batch's directory, config-relative (`.hactl_backups/trash/<trash_id>`). The path "
+                "sits under it at its original relative path; `<trash>.manifest.json` beside it records each "
+                "entry's original path, size and sha256 (a symlink: its target)."
+            ),
+        },
+    },
+}
+_CONFIG_RM_DESC = (
+    "Moves a file or a directory out of the config tree into "
+    "`.hactl_backups/trash/<trash_id>/<original path>` with one `os.rename` and writes a manifest. Nothing is "
+    "ever unlinked (C-18): a rename the filesystem refuses (`EXDEV`, a busy or read-only path, any `OSError`) is "
+    "a 409 with nothing moved, never a copy-then-delete. Dry run by default (C-4); the dry run makes every "
+    "check the apply makes and refuses with the same answer.\n\n"
+    "Refused (403 for the path guard, 409 otherwise, the message names the path and why): `secrets.yaml` and "
+    "anything under `.storage` (C-3); at the config root `configuration.yaml`, `automations.yaml`, "
+    "`scripts.yaml`, `scenes.yaml`, `home-assistant_v2.db*`, `home-assistant.log*`, `.HA_VERSION`, `deps/`, "
+    "`custom_components/`, `www/`, `blueprints/` and `hactl/`; anything in a `.hactl_backups` directory; any "
+    "file Home Assistant loads through a plain `!include` (C-15); a directory holding any of these, more than "
+    "5,000 files or 500 MB, a special file, an unreadable directory or another filesystem's mount. A path "
+    "Home Assistant loads through `!include_dir_*` is validated with `check_config` before and after the move: "
+    "an error or warning line the move added moves the path back (400, naming the lines), and so does a check "
+    "that cannot run (503; before the move, nothing moves). Warnings count because Home Assistant reports an "
+    "integration's broken config as a warning under `valid`. A problem already there does not block the "
+    "removal, and a path Home Assistant does not load moves without validation, so an already-broken config "
+    "never blocks cleanup."
+)
 _RELATED_ENTITY_SCHEMA = {
     "type": "object",
     "required": ["entity_id", "stale", "related", "stale_refs"],
@@ -966,6 +1073,42 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
             "required": True,
         },
         "response_schema": _CONFIG_WRITE_SCHEMA,
+    },
+    ("DELETE", "/v1/config/file"): {
+        "summary": "Move a file or directory into the trash (dry-run or apply)",
+        "description": _CONFIG_RM_DESC,
+        "tags": ["config"],
+        "parameters": [
+            {
+                "name": "path",
+                "in": "query",
+                "required": True,
+                "schema": {"type": "string"},
+                "description": "Config-relative path of a file, directory or symlink. Never the config directory.",
+            },
+            {"name": "dry_run", "in": "query", "required": False, "schema": {"type": "boolean", "default": True}},
+        ],
+        "response_schema": _CONFIG_RM_SCHEMA,
+    },
+    ("GET", "/v1/config/tree"): {
+        "summary": "Describe a file or directory subtree: entry count, bytes, the first 20 paths",
+        "description": (
+            "A read-only walk of one path, for the dry run of `DELETE /v1/config/file` and for reading a move "
+            "back (the original path answers 404, the trash batch lists it). Symlinks are not followed. Every "
+            "entry is listed, dot-names included, because a move takes them all; `.storage` is never entered "
+            "(C-3) and is refused as a path."
+        ),
+        "tags": ["config"],
+        "parameters": [
+            {
+                "name": "path",
+                "in": "query",
+                "required": True,
+                "schema": {"type": "string"},
+                "description": "Config-relative path of a file, directory or symlink. Never the config directory.",
+            },
+        ],
+        "response_schema": _CONFIG_TREE_SCHEMA,
     },
     # Related graph
     ("GET", "/v1/related/entity"): {

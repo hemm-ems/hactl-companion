@@ -12,9 +12,11 @@ from aiohttp import web
 # fixture replaces the module attributes, but these references stay intact.
 from companion.core_api import (
     _EXCERPT_CHARS,
+    ConfigReport,
     CoreAPIUnavailableError,
     call_service,
     check_config,
+    check_config_report,
     get_state,
     is_live_state,
     poll_for_entity,
@@ -132,6 +134,37 @@ async def test_check_config_invalid(aiohttp_server: Any, core_env: pytest.Monkey
     valid, errors = await check_config()
     assert valid is False
     assert "bad yaml" in errors
+
+
+async def test_check_config_report_keeps_the_warnings_a_valid_verdict_carries(
+    aiohttp_server: Any, core_env: pytest.MonkeyPatch
+) -> None:
+    """HA 2026.11.2's shape for an integration's broken config (observed live): "valid", the error as a warning."""
+    answer = {
+        "result": "valid",
+        "errors": None,
+        "warnings": "Invalid config for 'input_number' at a.yaml, line 2: required key 'max' not provided\nsecond",
+    }
+    server = await aiohttp_server(_make_core_app(check_result=answer))
+    core_env.setenv("CORE_API_URL", str(server.make_url("")))
+
+    report = await check_config_report()
+    assert report.valid is True and report.errors == ()
+    assert report.warnings == (
+        "Invalid config for 'input_number' at a.yaml, line 2: required key 'max' not provided",
+        "second",
+    )
+    assert report.problems() == frozenset(report.warnings)
+    assert (await check_config()) == (True, ""), "check_config keeps answering the verdict alone"
+
+
+async def test_check_config_report_names_an_invalid_verdict_without_errors(
+    aiohttp_server: Any, core_env: pytest.MonkeyPatch
+) -> None:
+    server = await aiohttp_server(_make_core_app(check_result={"result": "invalid", "errors": None}))
+    core_env.setenv("CORE_API_URL", str(server.make_url("")))
+    report = await check_config_report()
+    assert report == ConfigReport(False, ("unknown error",), ())
 
 
 async def test_check_config_no_token(monkeypatch: pytest.MonkeyPatch) -> None:

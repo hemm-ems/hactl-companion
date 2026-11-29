@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import re
 import subprocess
 import time
@@ -1796,3 +1797,224 @@ class TestInlineDomainIsReadable:
             # settle entity from the original config that this class does not
             # own. The file on disk is what the following tests read.
             _write_config_file(companion_url, auth_headers, "configuration.yaml", original)
+
+
+# ---------------------------------------------------------------------------
+# C-18: `DELETE /v1/config/file` moves into the trash, asked of the real stack
+# ---------------------------------------------------------------------------
+
+RM_COMPOSE_FILE = "docker-compose.integration.yaml"
+
+
+def _in_companion(script: str) -> str:
+    """Run Python in the companion container (it shares HA's /config volume); return stdout."""
+    result = subprocess.run(
+        ["docker", "compose", "-f", RM_COMPOSE_FILE, "exec", "-T", "companion", "python3", "-"],
+        input=script,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    return result.stdout
+
+
+def _seed_files(files: dict[str, str]) -> None:
+    """Write files straight into /config, past the path guard (dotfiles included)."""
+    _in_companion(
+        "from pathlib import Path\n"
+        + "".join(
+            f"p = Path('/config') / {path!r}\np.parent.mkdir(parents=True, exist_ok=True)\np.write_text({body!r})\n"
+            for path, body in files.items()
+        )
+    )
+
+
+def _drop(*paths: str) -> None:
+    _in_companion(
+        "import shutil, os\n"
+        + "".join(
+            f"p = '/config/{p}'\n"
+            "if os.path.isdir(p) and not os.path.islink(p): shutil.rmtree(p)\n"
+            "elif os.path.lexists(p): os.unlink(p)\n"
+            for p in paths
+        )
+    )
+
+
+def _rm(companion_url: str, auth_headers: dict[str, str], path: str, *, apply: bool) -> requests.Response:
+    params = {"path": path}
+    if apply:
+        params["dry_run"] = "false"
+    return requests.delete(f"{companion_url}/v1/config/file", params=params, headers=auth_headers, timeout=90)
+
+
+class TestConfigRm:
+    """The removal route against real HA: its filesystem, its check_config, its include loader."""
+
+    def test_config_rm_trash_is_on_the_config_filesystem_and_a_move_keeps_the_inode(
+        self, companion_url: str, auth_headers: dict[str, str], _ha_ready: None
+    ) -> None:
+        """The rename C-18 relies on is one device here: /config and its trash share st_dev, the inode survives.
+
+        This answers the question for this rig only (one named Docker volume).
+        The add-on's /config is the Supervisor's `homeassistant_config` bind
+        mount, which this cannot observe; the route refuses EXDEV either way.
+        """
+        _seed_files({"hactl_rm_inode/probe.txt": "inode\n"})
+        try:
+            before = _in_companion(
+                "import os\n"
+                "os.makedirs('/config/.hactl_backups', exist_ok=True)\n"
+                "print(os.stat('/config').st_dev, os.stat('/config/.hactl_backups').st_dev,"
+                " os.lstat('/config/hactl_rm_inode/probe.txt').st_ino)\n"
+            ).split()
+            assert before[0] == before[1], f"/config and its .hactl_backups are on different devices: {before}"
+
+            r = _rm(companion_url, auth_headers, "hactl_rm_inode", apply=True)
+            assert r.status_code == 200, r.text
+            body = r.json()
+            after = _in_companion(
+                f"import os\nprint(os.lstat('/config/{body['trash']}/hactl_rm_inode/probe.txt').st_ino)\n"
+            )
+            assert after.strip() == before[2], "the moved file has a new inode: the move copied instead of renaming"
+        finally:
+            _drop("hactl_rm_inode")
+
+    def test_config_rm_of_an_unloaded_tree_lands_in_the_trash_with_a_manifest(
+        self, companion_url: str, auth_headers: dict[str, str], _ha_ready: None
+    ) -> None:
+        files = {
+            "hactl_rm_orphan/notes.txt": "orphan notes\n",
+            "hactl_rm_orphan/sub/data.yaml": "a: 1\n",
+            "hactl_rm_orphan/.hidden": "dot\n",
+        }
+        _seed_files(files)
+        try:
+            dry = _rm(companion_url, auth_headers, "hactl_rm_orphan", apply=False)
+            assert dry.status_code == 200, dry.text
+            assert dry.json()["status"] == "dry_run" and dry.json()["moved"] == sorted(files)
+            assert _read_config_file(companion_url, auth_headers, "hactl_rm_orphan/notes.txt") is not None
+
+            r = _rm(companion_url, auth_headers, "hactl_rm_orphan", apply=True)
+            assert r.status_code == 200, r.text
+            body = r.json()
+            assert body["status"] == "moved" and body["loaded"] is False and body["validated"] is False
+            assert body["moved"] == sorted(files)
+            assert _read_config_file(companion_url, auth_headers, "hactl_rm_orphan/notes.txt") is None
+
+            check = _in_companion(
+                "import hashlib, json\n"
+                f"m = json.load(open('/config/{body['trash']}.manifest.json'))\n"
+                "bad = [e['path'] for e in m['entries'] if hashlib.sha256("
+                f"open('/config/{body['trash']}/' + e['path'], 'rb').read()).hexdigest() != e['sha256']]\n"
+                "print(json.dumps({'paths': sorted(e['path'] for e in m['entries']), 'bad': bad, 'path': m['path']}))\n"
+            )
+            manifest = json.loads(check)
+            assert manifest == {"paths": sorted(files), "bad": [], "path": "hactl_rm_orphan"}, manifest
+        finally:
+            _drop("hactl_rm_orphan")
+
+    def test_config_rm_a_missing_include_target_is_invalid_per_check_config(
+        self, companion_url: str, auth_headers: dict[str, str], _ha_ready: None
+    ) -> None:
+        """Why a plain `!include` target is refused, not validated: HA's own check_config rejects its absence."""
+        original = _read_config_file(companion_url, auth_headers, "configuration.yaml")
+        assert original is not None
+        _seed_files({"hactl_rm_included.yaml": "[]\n"})
+        try:
+            missing = original.rstrip("\n") + "\nsensor hactlrm: !include hactl_rm_absent.yaml\n"
+            r = _write_config_file(companion_url, auth_headers, "configuration.yaml", missing)
+            assert r.status_code == 400, f"HA accepted a config whose !include target is missing: {r.text}"
+            assert "hactl_rm_absent.yaml" in r.text, r.text
+
+            present = original.rstrip("\n") + "\nsensor hactlrm: !include hactl_rm_included.yaml\n"
+            r = _write_config_file(companion_url, auth_headers, "configuration.yaml", present)
+            assert r.status_code == 200, r.text
+            for apply in (False, True):
+                r = _rm(companion_url, auth_headers, "hactl_rm_included.yaml", apply=apply)
+                assert r.status_code == 409, r.text
+                assert "plain !include in configuration.yaml" in r.text, r.text
+            assert _read_config_file(companion_url, auth_headers, "hactl_rm_included.yaml") == "[]\n"
+        finally:
+            _write_config_file(companion_url, auth_headers, "configuration.yaml", original)
+            _drop("hactl_rm_included.yaml")
+
+    def test_check_config_reports_a_broken_integration_as_a_warning_under_valid(
+        self, companion_url: str, auth_headers: dict[str, str], ha_url: str, ha_token: str, _ha_ready: None
+    ) -> None:
+        """The oracle the removal's validation is built on (D-7): the verdict alone misses a broken integration.
+
+        `input_number` without its required `max:` leaves the integration unable
+        to set up, and HA answers `"result": "valid"` with the error under
+        `warnings`. So a removal compares every error and warning line before and
+        after the move; the verdict would wave this through.
+        """
+        original = _read_config_file(companion_url, auth_headers, "configuration.yaml")
+        assert original is not None
+        _seed_files({"hactl_rm_oracle/min.yaml": "0\n"})
+        try:
+            _seed_files(
+                {
+                    "configuration.yaml": original.rstrip("\n")
+                    + "\ninput_number:\n  hactl_rm_oracle: !include_dir_named hactl_rm_oracle\n"
+                }
+            )
+            r = requests.post(
+                f"{ha_url}/api/config/core/check_config",
+                headers={"Authorization": f"Bearer {ha_token}"},
+                timeout=90,
+            )
+            assert r.status_code == 200, r.text
+            answer = r.json()
+            assert answer["result"] == "valid", answer
+            assert "required key 'max' not provided" in (answer.get("warnings") or ""), answer
+        finally:
+            _seed_files({"configuration.yaml": original})
+            _drop("hactl_rm_oracle")
+
+    def test_config_rm_of_a_breaking_package_member_is_moved_back(
+        self, companion_url: str, auth_headers: dict[str, str], _ha_ready: None
+    ) -> None:
+        """A package's `!include_dir_named` part holding a required key: its removal adds a problem, so it is undone.
+
+        A `packages:` member on its own breaks nothing check_config can see when
+        removed (packages are independent; nothing checks references), so the
+        breaking member is one of a package's own `!include_dir_named` parts: the
+        `max:` that `input_number` requires. HA reports the result as a warning
+        under "valid" (the test above), which the before/after comparison catches.
+        """
+        original = _read_config_file(companion_url, auth_headers, "configuration.yaml")
+        assert original is not None
+        assert "\nhomeassistant:" not in "\n" + original, "the rig config already has a homeassistant: block"
+        _seed_files(
+            {
+                "hactl_rm_pkgs/hactl_rm.yaml": "input_number:\n  hactl_rm_num: !include_dir_named ../hactl_rm_num\n",
+                "hactl_rm_num/min.yaml": "0\n",
+                "hactl_rm_num/max.yaml": "10\n",
+                "hactl_rm_num/name.yaml": "Hactl RM\n",
+            }
+        )
+        wired = original.rstrip("\n") + "\nhomeassistant:\n  packages: !include_dir_named hactl_rm_pkgs\n"
+        try:
+            r = _write_config_file(companion_url, auth_headers, "configuration.yaml", wired)
+            assert r.status_code == 200, f"HA rejected the probe package: {r.text}"
+
+            dry = _rm(companion_url, auth_headers, "hactl_rm_num/max.yaml", apply=False)
+            assert dry.status_code == 200 and dry.json()["loaded"] is True, dry.text
+
+            r = _rm(companion_url, auth_headers, "hactl_rm_num/max.yaml", apply=True)
+            assert r.status_code == 400, f"removing a required key was not refused: {r.text}"
+            assert "required key 'max' not provided" in r.text and "Moved back" in r.text, r.text
+            assert _read_config_file(companion_url, auth_headers, "hactl_rm_num/max.yaml") == "10\n"
+
+            r = _rm(companion_url, auth_headers, "hactl_rm_num/name.yaml", apply=True)
+            assert r.status_code == 200, r.text
+            assert r.json()["loaded"] is True and r.json()["validated"] is True
+
+            r = _rm(companion_url, auth_headers, "hactl_rm_pkgs", apply=True)
+            assert r.status_code == 200, f"removing a whole package broke something check_config sees: {r.text}"
+            assert r.json()["validated"] is True
+        finally:
+            _write_config_file(companion_url, auth_headers, "configuration.yaml", original)
+            _drop("hactl_rm_pkgs", "hactl_rm_num")
