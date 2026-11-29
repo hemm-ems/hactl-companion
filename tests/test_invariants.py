@@ -126,6 +126,22 @@ def _seed_orphan_tree(config_dir: Path) -> None:
     (config_dir / "notebooks" / "link").symlink_to("../configuration.yaml")
 
 
+_RESTORE_ID = "20261128T120000Z"
+
+
+def _seed_trashed_tree(config_dir: Path) -> None:
+    """The orphan tree, moved into a batch with a fixed id the way a removal moves it, for the restore probe."""
+    _seed_orphan_tree(config_dir)
+    root = config_dir.resolve()
+    directory = root / BACKUP_DIRNAME / trash.TRASH_DIRNAME / _RESTORE_ID
+    directory.mkdir(parents=True)
+    batch = trash.Batch(
+        trash_id=_RESTORE_ID, directory=directory, source=root / "notebooks", dest=directory / "notebooks"
+    )
+    os.rename(batch.source, batch.dest)
+    trash.write_manifest(batch, root, kind="dir", loaded=False, validated=False)
+
+
 FILE_WRITES: dict[tuple[str, str], dict[str, Any]] = {
     ("DELETE", "/v1/config/file"): {
         # C-18: the path moves whole into the trash, so C-5's backup IS the trash copy.
@@ -136,6 +152,17 @@ FILE_WRITES: dict[tuple[str, str], dict[str, Any]] = {
         "apply": {"url": "/v1/config/file?path=notebooks&dry_run=false"},
         "whole_file_reason": "moves a path whole into the trash with one rename; rewrites no bytes of any file",
         "no_wiring_reason": "removes a path; creates no definition (a loaded path is validated by C-6 instead)",
+    },
+    ("POST", "/v1/config/trash/restore"): {
+        # C-20: the batch moves back whole with one rename; the only write outside the trash is that rename.
+        "restores_path": "notebooks",
+        "url": "/v1/config/trash/restore",
+        "json": {"trash_id": _RESTORE_ID},
+        "gated": True,
+        "seed": _seed_trashed_tree,
+        "apply": {"json": {"trash_id": _RESTORE_ID, "dry_run": False}},
+        "whole_file_reason": "moves a path whole out of the trash with one rename; rewrites no bytes of any file",
+        "no_wiring_reason": "puts back a path that was there; a path HA would load is validated by C-6 instead",
     },
     ("PUT", "/v1/config/file"): {
         "whole_file_reason": "the caller supplies the whole file; there is no single entry to scope a write to",
@@ -371,6 +398,15 @@ async def test_applied_write_backs_up_every_modified_file(
         if BACKUP_DIRNAME not in Path(name).parts and name in after and after[name] != content
     }
     removed = {name for name in before if BACKUP_DIRNAME not in Path(name).parts and name not in after}
+    if restored := probe.get("restores_path"):
+        # A restore writes only paths that were absent (C-20 never overwrites), so there is no prior content to
+        # back up; what it must keep is the trash's bytes, now at their old place.
+        batch = f"{BACKUP_DIRNAME}/{trash.TRASH_DIRNAME}/{_RESTORE_ID}"
+        put = {name[len(batch) + 1 :]: content for name, content in before.items() if name.startswith(batch + "/")}
+        assert put and all(name == restored or name.startswith(restored + "/") for name in put), put
+        assert not changed and not removed, f"{method} {path}: a restore changed {sorted(changed | removed)}"
+        assert {name: after.get(name) for name in put} == put, f"{method} {path}: restored bytes differ from the trash"
+        return
     assert changed or removed, (
         f"{method} {path}: apply request modified or removed no pre-existing file — probe no longer exercises a write"
     )
@@ -861,6 +897,14 @@ async def test_an_applied_write_never_unlinks_what_it_did_not_create(
         else:
             assert BACKUP_DIRNAME in Path(target).parts, f"{method} {path}: {name}({target}) outside the backups"
 
+    if restored := probe.get("restores_path"):
+        batch = f"{BACKUP_DIRNAME}/{trash.TRASH_DIRNAME}/{_RESTORE_ID}"
+        put = {name[len(batch) + 1 :]: content for name, content in before.items() if name.startswith(batch + "/")}
+        assert put, f"{method} {path}: the probe's batch holds nothing"
+        assert {name: after.get(name) for name in put} == put, f"{method} {path}: the restore lost or changed bytes"
+        assert not (config_dir / batch).exists(), f"{method} {path}: the empty batch scaffolding was left"
+        record = config_dir / (batch + trash.RESTORED_SUFFIX)
+        assert json.loads(record.read_text(encoding="utf-8"))["path"] == restored, "the manifest must be kept"
     if removed := probe.get("removes_path"):
         assert not (config_dir / removed).exists(), f"{method} {path}: the probe no longer removes {removed}"
         body = await resp.json()
@@ -870,7 +914,16 @@ async def test_an_applied_write_never_unlinks_what_it_did_not_create(
         assert set(rows) == moved, f"{method} {path}: the manifest lists {sorted(rows)}, the move took {sorted(moved)}"
 
 
-@pytest.mark.parametrize(("method", "path"), _params(REMOVALS.keys()))
+RESTORES = {key: probe for key, probe in FILE_WRITES.items() if "restores_path" in probe}
+RENAMERS = {**REMOVALS, **RESTORES}
+
+
+def test_a_restore_is_swept() -> None:
+    """Canary: the way back out of the trash keeps its C-18/C-20 coverage."""
+    assert RESTORES, "no route declares 'restores_path' — did the probe table lose its C-20 coverage?"
+
+
+@pytest.mark.parametrize(("method", "path"), _params(RENAMERS.keys()))
 @pytest.mark.parametrize("code", [errno.EXDEV, errno.EBUSY])
 async def test_a_refused_rename_moves_nothing_and_copies_nothing(
     client: TestClient,
@@ -881,8 +934,8 @@ async def test_a_refused_rename_moves_nothing_and_copies_nothing(
     path: str,
     code: int,
 ) -> None:
-    """C-18: a rename the filesystem refuses is a 409 with the disk as it was — never copy-then-delete."""
-    probe = REMOVALS[(method, path)]
+    """C-18, C-20: a rename the filesystem refuses is a 409 with the disk as it was — never copy-then-delete."""
+    probe = RENAMERS[(method, path)]
     if seed := probe.get("seed"):
         seed(config_dir)
     before = _snapshot(config_dir)

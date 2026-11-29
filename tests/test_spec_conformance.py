@@ -30,6 +30,7 @@ the file) — the check that would have caught the P2-2/-3/-4 drift.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import time
@@ -42,7 +43,8 @@ import jsonschema
 import pytest
 from aiohttp.test_utils import TestClient
 
-from companion import core_api, logbuffer, surgical, wg, wg_monitor
+from companion import core_api, logbuffer, surgical, trash, wg, wg_monitor
+from companion.backups import BACKUP_DIRNAME
 from companion.openapi import ENDPOINT_META
 from companion.routes import (
     automations,
@@ -225,6 +227,42 @@ def _seed_orphan_tree(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None
     (config_dir / "notebooks" / "sub").mkdir(parents=True, exist_ok=True)
     (config_dir / "notebooks" / "a.ipynb").write_text("{}\n", encoding="utf-8")
     (config_dir / "notebooks" / "sub" / "b.txt").write_text("b\n", encoding="utf-8")
+
+
+def _trash_batch(config_dir: Path, trash_id: str, rel: str, *, validated: bool = False) -> None:
+    """Move ``rel`` into a batch with a fixed id, the way a removal does (the probes need ids they can name)."""
+    root = config_dir.resolve()
+    directory = root / BACKUP_DIRNAME / trash.TRASH_DIRNAME / trash_id
+    dest = directory / rel
+    dest.parent.mkdir(parents=True)
+    batch = trash.Batch(trash_id=trash_id, directory=directory, source=root / rel, dest=dest)
+    kind = "dir" if batch.source.is_dir() else "file"
+    os.rename(batch.source, dest)
+    trash.write_manifest(batch, root, kind=kind, loaded=validated, validated=validated)
+
+
+def _seed_trash_listing(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A healthy batch, one whose original exists again (``occupied``), and a damaged one (``problem``)."""
+    _seed_orphan_tree(config_dir, monkeypatch)
+    _trash_batch(config_dir, "20261127T100000Z", "notebooks")
+    _trash_batch(config_dir, "20261128T100000Z", "packages/energy.yaml", validated=True)
+    (config_dir / "packages" / "energy.yaml").write_text("{}\n", encoding="utf-8")
+    trash_dir = config_dir / BACKUP_DIRNAME / trash.TRASH_DIRNAME
+    (trash_dir / "20261129T100000Z").mkdir()
+
+
+def _seed_trash_restore(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A batch whose original's parents are gone too, so the restore reports ``recreated``."""
+    (config_dir / "esphome" / "archive").mkdir(parents=True)
+    (config_dir / "esphome" / "archive" / "old.yaml").write_text("esphome: {}\n", encoding="utf-8")
+    _trash_batch(config_dir, "20261128T100000Z", "esphome/archive/old.yaml")
+    os.rmdir(config_dir / "esphome" / "archive")
+    os.rmdir(config_dir / "esphome")
+
+
+def _seed_trash_restore_loaded(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A member of `packages: !include_dir_named packages`, removed validated: restored validated."""
+    _trash_batch(config_dir, "20261129T100000Z", "packages/energy.yaml", validated=True)
 
 
 def _seed_storage_helpers(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -477,6 +515,29 @@ RESPONSE_PROBES: dict[tuple[str, str], tuple[Probe, ...]] = {
     ),
     ("GET", "/v1/config/tree"): (
         Probe("/v1/config/tree?path=notebooks", setup=_seed_orphan_tree, expect={"kind": "dir", "files": 2}),
+    ),
+    ("GET", "/v1/config/trash"): (Probe("/v1/config/trash", setup=_seed_trash_listing),),
+    ("POST", "/v1/config/trash/restore"): (
+        Probe(
+            "/v1/config/trash/restore",
+            label="dry",
+            json_body={"trash_id": "20261128T100000Z"},
+            setup=_seed_trash_restore,
+            expect={"status": "dry_run", "recreated": ["esphome", "esphome/archive"]},
+        ),
+        Probe(
+            "/v1/config/trash/restore",
+            label="apply",
+            json_body={"trash_id": "20261128T100000Z", "dry_run": False},
+            expect={"status": "restored", "loaded": False, "validated": False},
+        ),
+        Probe(
+            "/v1/config/trash/restore",
+            label="apply-loaded",
+            json_body={"trash_id": "20261129T100000Z", "dry_run": False},
+            setup=_seed_trash_restore_loaded,
+            expect={"status": "restored", "loaded": True, "validated": True},
+        ),
     ),
     ("GET", "/v1/config/block"): (
         Probe("/v1/config/block?path=automations.yaml&id=automation.door_light"),

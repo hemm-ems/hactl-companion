@@ -355,6 +355,10 @@ def _plan_removal(root: Path, leaf: Path) -> tuple[trash.Survey, bool]:
 def _refusal(exc: trash.RefusedError) -> web.HTTPException:
     if exc.status == 503:
         return web.HTTPServiceUnavailable(text=exc.reason)
+    if exc.status == 404:
+        return web.HTTPNotFound(text=exc.reason)
+    if exc.status == 400:
+        return web.HTTPBadRequest(text=exc.reason)
     return web.HTTPConflict(text=exc.reason)
 
 
@@ -451,6 +455,115 @@ def _move_back_note(batch: trash.Batch) -> str:
     return "Moved back; nothing is in the trash."
 
 
+async def get_config_trash(request: web.Request) -> web.Response:
+    """GET /v1/config/trash — every batch a removal left, newest first; a damaged one with its ``problem`` (D-8)."""
+    root = Path(request.app["config_base_path"]).resolve()
+    try:
+        rows = await asyncio.to_thread(trash.list_batches, root)
+    except trash.RefusedError as exc:
+        raise _refusal(exc) from exc
+    return web.json_response({"batches": rows})
+
+
+def _plan_restore(root: Path, trash_id: str) -> tuple[trash.RestorePlan, bool]:
+    """Every check a restore makes, in the dry run and the apply alike: the plan and whether it is validated.
+
+    Validated when the removal was (the manifest says so) or when Home Assistant
+    would load the path now (D-8): a config that started loading the path after
+    it was removed must not get it back unchecked.
+    """
+    try:
+        plan = trash.plan_restore(root, trash_id)
+    except trash.RefusedError as exc:
+        raise _refusal(exc) from exc
+    try:
+        graph = load_graph(root)
+    except GraphUnreadableError as exc:
+        raise web.HTTPConflict(text=exc.reason) from exc
+    entries = [str(root / rel) for rel in plan.restored]
+    return plan, plan.stored.validated or graph.would_load(str(plan.target), entries)
+
+
+async def post_config_trash_restore(request: web.Request) -> web.Response:
+    """POST /v1/config/trash/restore {trash_id, dry_run} — move a batch back where it came from (C-20)."""
+    try:
+        body = await request.json()
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text="Request body must be valid JSON") from exc
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="Request body must be a JSON object")
+    trash_id = body.get("trash_id")
+    if not isinstance(trash_id, str) or not trash.is_trash_id(trash_id):
+        raise web.HTTPBadRequest(
+            text="'trash_id' must be a trash id as GET /v1/config/trash lists it, e.g. 20261129T143012Z"
+        )
+    dry_run = body.get("dry_run", True)
+    if not isinstance(dry_run, bool):
+        raise web.HTTPBadRequest(text="'dry_run' must be a JSON boolean")
+
+    root = Path(request.app["config_base_path"]).resolve()
+    # The sha256 comparison reads every file in the batch; up to the cap, off the event loop.
+    plan, loaded = await asyncio.to_thread(_plan_restore, root, trash_id)
+    stored = plan.stored
+    answer: dict[str, object] = {
+        "trash_id": trash_id,
+        "trash": os.path.relpath(stored.directory, root),
+        "path": stored.rel,
+        "kind": stored.kind,
+        "files": stored.files,
+        "bytes": stored.bytes,
+        "restored": plan.restored,
+        "recreated": [os.path.relpath(path, root) for path in plan.recreate],
+        "loaded": loaded,
+    }
+    if dry_run:
+        return web.json_response({"status": "dry_run", **answer})
+
+    # As on DELETE: before and after, every error and warning line compared (D-7, D-8).
+    before = await _config_report() if loaded else None
+    if isinstance(before, str):
+        raise web.HTTPServiceUnavailable(text=f"Config validation could not run: {before}. Nothing was restored.")
+
+    try:
+        created = trash.put_back(plan)
+    except trash.RefusedError as exc:
+        raise _refusal(exc) from exc
+
+    validated = False
+    if isinstance(before, core_api.ConfigReport):
+        after = await _config_report()
+        if not isinstance(after, core_api.ConfigReport):
+            note = _take_back_note(plan, created)
+            raise web.HTTPServiceUnavailable(text=f"Config validation could not run: {after or 'no validator'}. {note}")
+        new = sorted(after.problems() - before.problems())
+        if new:
+            note = _take_back_note(plan, created)
+            listed = "; ".join(new)
+            raise web.HTTPBadRequest(text=f"Config validation failed: restoring {stored.rel} adds: {listed}. {note}")
+        validated = True
+
+    try:
+        await asyncio.to_thread(trash.close_restore, plan)
+    except OSError as exc:
+        raise web.HTTPInternalServerError(
+            text=f"{stored.rel} was restored, but its batch {trash_id} could not be closed ({_os_reason(exc)}); "
+            "the trash still lists it"
+        ) from exc
+    return web.json_response({"status": "restored", **answer, "validated": validated})
+
+
+def _take_back_note(plan: trash.RestorePlan, created: list[Path]) -> str:
+    """Undo a validated restore that failed; a move back that fails too is a 500 naming where the path is."""
+    try:
+        trash.take_back(plan, created)
+    except OSError as exc:
+        raise web.HTTPInternalServerError(
+            text=f"Config validation failed after the restore, and moving it back into the trash failed too "
+            f"({_os_reason(exc)}); the path is at {plan.stored.rel}"
+        ) from exc
+    return f"Moved back into the trash; nothing was restored ({plan.stored.trash_id} is unchanged)."
+
+
 routes: list[RouteDef] = [
     RouteDef("GET", "/v1/config/files", get_config_files),
     RouteDef("GET", "/v1/config/file", get_config_file),
@@ -458,4 +571,6 @@ routes: list[RouteDef] = [
     RouteDef("PUT", "/v1/config/file", put_config_file),
     RouteDef("DELETE", "/v1/config/file", delete_config_file),
     RouteDef("GET", "/v1/config/tree", get_config_tree),
+    RouteDef("GET", "/v1/config/trash", get_config_trash),
+    RouteDef("POST", "/v1/config/trash/restore", post_config_trash_restore),
 ]

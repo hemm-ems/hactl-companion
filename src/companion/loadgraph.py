@@ -68,6 +68,29 @@ class LoadGraph:
         """True if an ``!include_dir_*`` member or directory is at or below ``path``."""
         return _first_under(self.members, path) is not None or _first_under(self.dir_roots, path) is not None
 
+    def would_load(self, path: str, entries: list[str]) -> bool:
+        """True if Home Assistant would load ``path`` or one of its ``entries`` were they there (a restore).
+
+        :meth:`loads_under` sees only what exists: a member in the trash is no
+        member. Here a plain ``!include`` names it (recorded whether or not the
+        target exists), or it is a file an ``!include_dir_*`` directory above it
+        would select: ``*.yaml``, no dot-name on the way down, not
+        ``secrets.yaml`` (:func:`_dir_members`'s selection).
+        """
+        if self.plain_under(path) is not None or self.loads_under(path):
+            return True
+        for entry in entries:
+            for directory in self.dir_roots:
+                prefix = directory + os.sep
+                if not entry.startswith(prefix):
+                    continue
+                parts = entry[len(prefix) :].split(os.sep)
+                if any(part.startswith(".") for part in parts):
+                    continue
+                if fnmatch.fnmatchcase(parts[-1], "*.yaml") and not is_denied(parts[-1]):
+                    return True
+        return False
+
 
 def _first_under(table: dict[str, str], path: str) -> tuple[str, str] | None:
     prefix = path + os.sep
