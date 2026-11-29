@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 
-from companion.pathguard import is_denied, is_denied_path, is_within
+from companion.pathguard import confine_leaf, is_denied, is_denied_path, is_within
 from companion.routes.config import _resolve_config_path
 
 
@@ -84,3 +84,30 @@ def test_resolve_config_path_rejects_sibling_prefix(tmp_path: Path) -> None:
     (tmp_path / "config2").mkdir()
     with pytest.raises(web.HTTPBadRequest):
         _resolve_config_path(str(base), "../config2/x.yaml")
+
+
+def test_confine_leaf_keeps_a_symlinked_leaf_as_named(tmp_path: Path) -> None:
+    (tmp_path / "configuration.yaml").write_text("a: 1")
+    (tmp_path / "link.yaml").symlink_to("configuration.yaml")
+    assert confine_leaf(tmp_path, "link.yaml") == tmp_path.resolve() / "link.yaml"
+
+
+def test_confine_leaf_resolves_a_symlinked_parent(tmp_path: Path) -> None:
+    (tmp_path / "real").mkdir()
+    (tmp_path / "alias").symlink_to("real")
+    assert confine_leaf(tmp_path, "alias/x.yaml") == tmp_path.resolve() / "real" / "x.yaml"
+
+
+def test_confine_leaf_refuses_a_parent_symlinked_outside(tmp_path: Path) -> None:
+    base = tmp_path / "config"
+    base.mkdir()
+    (tmp_path / "config2").mkdir()
+    (base / "out").symlink_to(tmp_path / "config2")
+    with pytest.raises(ValueError, match="traversal"):
+        confine_leaf(base, "out/x.yaml")
+
+
+@pytest.mark.parametrize("target", ["", ".", "./", "..", "../config2/x", "a/../..", "a/..", "/etc/passwd"])
+def test_confine_leaf_refuses_the_base_and_anything_above_it(tmp_path: Path, target: str) -> None:
+    with pytest.raises(ValueError, match="traversal"):
+        confine_leaf(tmp_path, target)

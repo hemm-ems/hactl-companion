@@ -221,6 +221,12 @@ def _seed_ref_sources(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None
 ALL_SOURCES_PARAM = "config,esphome,entries"
 
 
+def _seed_orphan_tree(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (config_dir / "notebooks" / "sub").mkdir(parents=True, exist_ok=True)
+    (config_dir / "notebooks" / "a.ipynb").write_text("{}\n", encoding="utf-8")
+    (config_dir / "notebooks" / "sub" / "b.txt").write_text("b\n", encoding="utf-8")
+
+
 def _seed_storage_helpers(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A helper created in HA's UI — the only kind a normally-configured instance has."""
     seed_storage_helpers(config_dir, ["input_boolean"])
@@ -453,6 +459,24 @@ RESPONSE_PROBES: dict[tuple[str, str], tuple[Probe, ...]] = {
             # P2-4: the spec omitted `validated` while the handler returned it.
             expect={"validated": True},
         ),
+    ),
+    ("DELETE", "/v1/config/file"): (
+        Probe("/v1/config/file?path=notebooks", label="dry", setup=_seed_orphan_tree, expect={"status": "dry_run"}),
+        Probe(
+            "/v1/config/file?path=notebooks&dry_run=false",
+            label="apply",
+            setup=_seed_orphan_tree,
+            expect={"status": "moved", "loaded": False, "validated": False},
+        ),
+        # A member of `packages: !include_dir_named packages`: validated, so `validated` is True.
+        Probe(
+            "/v1/config/file?path=packages/energy.yaml&dry_run=false",
+            label="apply-loaded",
+            expect={"status": "moved", "loaded": True, "validated": True},
+        ),
+    ),
+    ("GET", "/v1/config/tree"): (
+        Probe("/v1/config/tree?path=notebooks", setup=_seed_orphan_tree, expect={"kind": "dir", "files": 2}),
     ),
     ("GET", "/v1/config/block"): (
         Probe("/v1/config/block?path=automations.yaml&id=automation.door_light"),

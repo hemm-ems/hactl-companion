@@ -17,7 +17,11 @@ can.
 from __future__ import annotations
 
 import difflib
+import errno
+import json
+import os
 import re
+import shutil
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -26,6 +30,7 @@ import pytest
 from aiohttp.test_utils import TestClient
 from ruamel.yaml import YAML
 
+from companion import trash
 from companion.backups import BACKUP_DIRNAME
 from companion.openapi import ENDPOINT_META
 from companion.refsources import ESPHOME_DIR, SEARCH_ONLY_SOURCES
@@ -113,7 +118,25 @@ def _seed_ref_target(config_dir: Path) -> None:
 #   surgical: the file this route writes — C-14 sweeps it and proves the write
 #           left every byte outside its own entry alone. A route that rewrites a
 #           whole file by nature must give a `whole_file_reason` instead.
+def _seed_orphan_tree(config_dir: Path) -> None:
+    """A tree Home Assistant does not load, for the path-removal probe."""
+    (config_dir / "notebooks" / "sub").mkdir(parents=True)
+    (config_dir / "notebooks" / "a.ipynb").write_text("{}\n", encoding="utf-8")
+    (config_dir / "notebooks" / "sub" / "b.txt").write_text("b\n", encoding="utf-8")
+    (config_dir / "notebooks" / "link").symlink_to("../configuration.yaml")
+
+
 FILE_WRITES: dict[tuple[str, str], dict[str, Any]] = {
+    ("DELETE", "/v1/config/file"): {
+        # C-18: the path moves whole into the trash, so C-5's backup IS the trash copy.
+        "removes_path": "notebooks",
+        "url": "/v1/config/file?path=notebooks",
+        "gated": True,
+        "seed": _seed_orphan_tree,
+        "apply": {"url": "/v1/config/file?path=notebooks&dry_run=false"},
+        "whole_file_reason": "moves a path whole into the trash with one rename; rewrites no bytes of any file",
+        "no_wiring_reason": "removes a path; creates no definition (a loaded path is validated by C-6 instead)",
+    },
     ("PUT", "/v1/config/file"): {
         "whole_file_reason": "the caller supplies the whole file; there is no single entry to scope a write to",
         "url": "/v1/config/file?path=automations.yaml",
@@ -278,7 +301,14 @@ def test_dry_run_gated_classification_matches_spec() -> None:
 
 
 def _snapshot(root: Path) -> dict[str, bytes]:
-    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    """Every file's bytes; a symlink as its own text, never followed (a moved link may dangle in the trash)."""
+    found: dict[str, bytes] = {}
+    for p in root.rglob("*"):
+        if p.is_symlink():
+            found[str(p.relative_to(root))] = b"symlink -> " + os.readlink(p).encode()
+        elif p.is_file():
+            found[str(p.relative_to(root))] = p.read_bytes()
+    return found
 
 
 def _request_kwargs(probe: dict[str, Any], auth_headers: dict[str, str], *, apply: bool = False) -> dict[str, Any]:
@@ -338,9 +368,12 @@ async def test_applied_write_backs_up_every_modified_file(
     changed = {
         name
         for name, content in before.items()
-        if BACKUP_DIRNAME not in Path(name).parts and after.get(name, content) != content
+        if BACKUP_DIRNAME not in Path(name).parts and name in after and after[name] != content
     }
-    assert changed, f"{method} {path}: apply request modified no pre-existing file — probe no longer exercises a write"
+    removed = {name for name in before if BACKUP_DIRNAME not in Path(name).parts and name not in after}
+    assert changed or removed, (
+        f"{method} {path}: apply request modified or removed no pre-existing file — probe no longer exercises a write"
+    )
 
     for name in changed:
         rel = Path(name)
@@ -351,6 +384,18 @@ async def test_applied_write_backs_up_every_modified_file(
         assert any(after[b] == before[name] for b in candidates), (
             f"{method} {path}: modified {name} without a backup of the prior content in {backup_rel_dir}/"
         )
+    # A removal's backup is the trash (C-18): the same bytes, at the same relative path, in one batch.
+    for name in removed:
+        assert any(after.get(f"{batch}/{name}") == before[name] for batch in _trash_batches(after)), (
+            f"{method} {path}: removed {name} without its content in {BACKUP_DIRNAME}/{trash.TRASH_DIRNAME}/<id>/"
+        )
+
+
+def _trash_batches(snapshot: dict[str, bytes]) -> set[str]:
+    prefix = Path(BACKUP_DIRNAME) / trash.TRASH_DIRNAME
+    return {
+        str(prefix / Path(name).relative_to(prefix).parts[0]) for name in snapshot if Path(name).is_relative_to(prefix)
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -720,3 +765,141 @@ async def test_a_widened_write_writes_only_config_and_reports_the_rest(
     assert reported == set(SEARCH_ONLY_SOURCES), (
         f"{method} {path}: every search-only source held a hit; unwritable named {sorted(reported)}"
     )
+
+
+# ---------------------------------------------------------------------------
+# C-18: a delete moves, never unlinks
+# ---------------------------------------------------------------------------
+
+REMOVALS = {key: probe for key, probe in FILE_WRITES.items() if "removes_path" in probe}
+
+
+def test_every_delete_declares_what_it_removes() -> None:
+    """Canary: a DELETE either moves a path (C-18 sweeps it) or edits one entry in a file that stays.
+
+    An entry delete (`DELETE /v1/config/automation`) rewrites a file that stays
+    where it is, so C-14 bounds the bytes it changes and C-5 keeps the old ones.
+    A path delete has no file left to back up in place; only the trash can hold
+    what it took, and only a move puts it there.
+    """
+    deletes = {key for key in ENDPOINT_META if key[0] == "DELETE"}
+    undeclared = {key for key in deletes if key not in REMOVALS and "surgical" not in FILE_WRITES.get(key, {})}
+    assert not undeclared, (
+        f"DELETE routes with no removal stance: {sorted(undeclared)} — a route that removes a file or directory "
+        "needs 'removes_path' (the path its probe removes; C-18 sweeps it); a route that removes one entry from a "
+        "file needs 'surgical'"
+    )
+    assert REMOVALS, "no route declares 'removes_path' — did the probe table lose its C-18 coverage?"
+
+
+_UNLINKERS = (
+    (os, "unlink"),
+    (os, "remove"),
+    (os, "rmdir"),
+    (os, "removedirs"),
+    (shutil, "rmtree"),
+    (Path, "unlink"),
+    (Path, "rmdir"),
+)
+_COPIERS = ((shutil, "copy"), (shutil, "copy2"), (shutil, "copyfile"), (shutil, "copytree"), (shutil, "move"))
+
+
+def _record(monkeypatch: pytest.MonkeyPatch, targets: Any, calls: list[tuple[str, str]], *, run: bool) -> None:
+    for owner, name in targets:
+        real = getattr(owner, name)
+
+        def _wrapped(*args: Any, _real: Any = real, _name: str = name, **kwargs: Any) -> Any:
+            calls.append((_name, str(args[0])))
+            return _real(*args, **kwargs) if run else None
+
+        monkeypatch.setattr(owner, name, _wrapped)
+
+
+def _in_trash(config_dir: Path, path: str) -> bool:
+    return Path(path).is_relative_to(config_dir.resolve() / BACKUP_DIRNAME / trash.TRASH_DIRNAME)
+
+
+@pytest.mark.parametrize(("method", "path"), _params(FILE_WRITES.keys()))
+async def test_an_applied_write_never_unlinks_what_it_did_not_create(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+) -> None:
+    """C-18 over every writer: what was on disk before is on disk after, in place or in the trash.
+
+    Two halves. The disk half: every pre-existing file outside ``.hactl_backups``
+    either still exists or sits, byte-identical, in one trash batch. The call
+    half: no unlink-family call touches a path outside ``.hactl_backups`` (C-5's
+    rotation prunes its own old backups there), and inside the trash the only
+    removal is ``rmdir`` (which cannot take a non-empty directory).
+    """
+    probe = FILE_WRITES[(method, path)]
+    if seed := probe.get("seed"):
+        seed(config_dir)
+    before = _snapshot(config_dir)
+    calls: list[tuple[str, str]] = []
+    _record(monkeypatch, _UNLINKERS, calls, run=True)
+
+    url = _probe_url(probe, apply=True)
+    resp = await client.request(method, url, **_request_kwargs(probe, auth_headers, apply=True))
+    assert resp.status < 400, await resp.text()
+    monkeypatch.undo()
+    after = _snapshot(config_dir)
+
+    for name, content in before.items():
+        if BACKUP_DIRNAME in Path(name).parts or after.get(name) is not None:
+            continue
+        assert any(after.get(f"{batch}/{name}") == content for batch in _trash_batches(after)), (
+            f"{method} {path}: {name} vanished without its bytes in the trash"
+        )
+    for name, target in calls:
+        if _in_trash(config_dir, target):
+            assert name == "rmdir", f"{method} {path}: {name}({target}) removed something from the trash"
+        else:
+            assert BACKUP_DIRNAME in Path(target).parts, f"{method} {path}: {name}({target}) outside the backups"
+
+    if removed := probe.get("removes_path"):
+        assert not (config_dir / removed).exists(), f"{method} {path}: the probe no longer removes {removed}"
+        body = await resp.json()
+        manifest = config_dir / (body["trash"] + trash.MANIFEST_SUFFIX)
+        rows = {row["path"]: row for row in json.loads(manifest.read_text(encoding="utf-8"))["entries"]}
+        moved = {name for name in before if name == removed or name.startswith(removed + "/")}
+        assert set(rows) == moved, f"{method} {path}: the manifest lists {sorted(rows)}, the move took {sorted(moved)}"
+
+
+@pytest.mark.parametrize(("method", "path"), _params(REMOVALS.keys()))
+@pytest.mark.parametrize("code", [errno.EXDEV, errno.EBUSY])
+async def test_a_refused_rename_moves_nothing_and_copies_nothing(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    code: int,
+) -> None:
+    """C-18: a rename the filesystem refuses is a 409 with the disk as it was — never copy-then-delete."""
+    probe = REMOVALS[(method, path)]
+    if seed := probe.get("seed"):
+        seed(config_dir)
+    before = _snapshot(config_dir)
+    copies: list[tuple[str, str]] = []
+    _record(monkeypatch, _COPIERS, copies, run=False)
+
+    def _refuse(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        raise OSError(code, os.strerror(code), str(src))
+
+    monkeypatch.setattr(os, "rename", _refuse)
+    monkeypatch.setattr(os, "replace", _refuse)
+
+    url = _probe_url(probe, apply=True)
+    resp = await client.request(method, url, **_request_kwargs(probe, auth_headers, apply=True))
+    text = await resp.text()
+    monkeypatch.undo()
+    assert resp.status == 409, text
+    assert errno.errorcode[code] in text, text
+    assert copies == [], f"{method} {path}: fell back to copying: {copies}"
+    assert _snapshot(config_dir) == before, f"{method} {path}: a refused rename changed the disk"
