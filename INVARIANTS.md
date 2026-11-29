@@ -114,8 +114,9 @@ Every endpoint that declares a `dry_run` parameter (query or request body)
 defaults it to `true` in the spec **and** in the handler: a request that
 omits `dry_run` must not modify any file on disk. Scope note: the update
 endpoints (`PUT` on file/template/script/automation), `POST /v1/ref/replace`
-and `DELETE /v1/config/file` (a path removal, C-18) offer dry-run; creates and
-entry deletes apply immediately and are covered by C-5.
+`DELETE /v1/config/file` (a path removal, C-18) and `POST
+/v1/config/trash/restore` (its way back, C-20; `dry_run` in the JSON body) offer
+dry-run; creates and entry deletes apply immediately and are covered by C-5.
 
 - Enforced by: `tests/test_invariants.py::test_every_declared_dry_run_defaults_true`
   (spec), `::test_omitted_dry_run_never_touches_disk` (behavior),
@@ -133,9 +134,14 @@ no later backup can push it out. A second copy would double the disk a removal
 uses, for content that already sits, unchanged, where it can be moved back
 from.
 
+A restore (C-20) writes only a path that is absent, so it has no prior content
+to back up; what it must keep is the trash's bytes, which land unchanged at
+their old place (the same rename, the other way), and the manifest, kept as
+the `<trash_id>.restored.json` record.
+
 - Enforced by: `tests/test_invariants.py::test_applied_write_backs_up_every_modified_file`
   (all file-mutating routes: a modified file has its backup, a removed one its
-  trash copy), `tests/test_config_write.py::test_apply_creates_backup`
+  trash copy, a restored one the trash's bytes), `tests/test_config_write.py::test_apply_creates_backup`
 
 ## C-6 — Validate or roll back on applied config writes
 
@@ -156,6 +162,14 @@ include graph does not load is not validated: nothing Home Assistant reads
 changed. `PUT /v1/config/file` still judges by the verdict alone, which lets
 exactly that class through; that is a known gap, not this law's claim.
 
+An applied `POST /v1/config/trash/restore` is validated the same way, before
+and after the move back, when the removal was (its manifest says `validated`)
+or when Home Assistant would load the path now (D-8: the config may have
+started including it since). A line the restore added puts the path back into
+the trash (400), and so does a check that cannot run after the move (503);
+unavailable before the move, nothing is restored. The dry run never runs
+`check_config`; it reports `loaded`, whether the apply will.
+
 - Enforced by: `tests/test_config_write.py::test_apply_validation_failure_restores`,
   `::test_apply_new_file_validation_failure_removes_file`,
   `::test_apply_validation_unavailable_rolls_back`,
@@ -164,7 +178,12 @@ exactly that class through; that is a known gap, not this law's claim.
   `::test_a_problem_that_was_already_there_does_not_block_a_loaded_removal`,
   `::test_an_unloaded_tree_lands_in_the_trash_with_a_manifest` (no `check_config` call),
   `tests/integration/test_live.py::TestConfigRm::test_check_config_reports_a_broken_integration_as_a_warning_under_valid`,
-  `::test_config_rm_of_a_breaking_package_member_is_moved_back`
+  `::test_config_rm_of_a_breaking_package_member_is_moved_back`,
+  `tests/test_config_trash.py::test_a_restore_that_adds_a_problem_goes_back_into_the_trash`
+  (a new warning, a new error, unavailable after), `::test_unavailable_validation_before_the_move_restores_nothing`,
+  `::test_a_path_home_assistant_loads_now_is_validated_though_its_removal_was_not`,
+  `::test_an_unloaded_removal_is_restored_unvalidated`,
+  `tests/integration/test_live.py::TestConfigTrash::test_restoring_a_package_member_is_validated_and_the_config_valid`
 
 ## C-7 — The spec is generated and complete
 
@@ -543,7 +562,10 @@ A route that removes a file or directory from `/config` (`DELETE
 its size and sha256 (a symlink with its target text). No route calls an
 unlink-family function on a path outside `.hactl_backups`, and inside the trash
 the only removal is `rmdir`, which cannot take a non-empty directory: it clears
-the empty scaffolding of a move that was refused or moved back.
+the empty scaffolding of a move that was refused, moved back or restored
+(C-20). The one `rmdir` outside the backups is a restore taking back the empty
+parent directories that same request created, when it is refused or moved
+back; nothing that was there before the request is ever removed.
 
 A rename is atomic on one filesystem and impossible across two. There it fails
 with `EXDEV`, and the route answers 409 with nothing moved. The same holds for
@@ -582,7 +604,9 @@ not block unrelated cleanup (C-6 says how a loaded one is validated).
   the manifest lists exactly what moved), `::test_a_refused_rename_moves_nothing_and_copies_nothing`
   (`EXDEV` and `EBUSY`: 409, disk unchanged, no copy call);
   `tests/test_config_rm.py` (traversal, symlinks, the refuse list, the include
-  graph, the cap, the failed rename); `tests/integration/test_live.py::test_config_rm_*`
+  graph, the cap, the failed rename); `tests/test_config_trash.py::test_a_refused_restore_takes_back_the_parents_it_created`,
+  `::test_a_refused_rename_restores_nothing_and_takes_back_its_parents` (the
+  one `rmdir` outside the backups); `tests/integration/test_live.py::test_config_rm_*`
   (one device and the inode kept, a missing `!include` target invalid per
   `check_config`, a breaking `packages/` member moved back, an unloaded tree in
   the trash with its manifest)
@@ -621,6 +645,52 @@ this decides whether a source may be written at all.
   `tests/test_refsources.py::test_replace_reports_esphome_and_entries_as_unwritable_and_writes_neither`,
   `::test_replace_without_config_writes_nothing`,
   `::test_omitted_sources_is_the_old_response_byte_for_byte`
+
+## C-20 — A restore never overwrites, and trusts nothing the trash says
+
+`POST /v1/config/trash/restore` moves a batch back with the same single
+`os.rename` C-18 moved it with, and fails the same way: `EXDEV` or any other
+`OSError` is a 409 with nothing restored, never a copy. It never writes over
+anything: a path that exists again (`lexists`, so a dangling symlink counts) is
+a 409, asked in the dry run and again right before the rename. Python has no
+`RENAME_NOREPLACE`, so a path created in the instant between that last check
+and the rename would be replaced; the window is the same one C-6's move back
+has (D-8).
+
+The trash lives in `/config`, where the File editor and a Samba share can
+change it, so the manifest and the tree are untrusted input. A restore
+refuses, in the dry run and the apply alike: a missing or unparseable
+manifest, one naming another id, a field of the wrong type, an entry outside
+its path; a tree that disagrees with the manifest (an entry missing, added,
+of another kind, resized, a symlink pointing elsewhere) or a file whose sha256
+differs; a path or an entry C-18 refuses to remove (everything C-3 denies, the
+backups, Home Assistant's own files, `hactl/`); a path whose parent resolves
+through a symlink. The listing (`GET /v1/config/trash`) shows a damaged batch
+with its `problem`, never hides it, and compares presence, kind and size only;
+the sha256 check is the restore's.
+
+Missing parent directories are recreated, since every ancestor of the original
+path existed when it was removed. Refused: an ancestor that is a file or a
+symlink now, and an ancestor another batch holds (recreating it would make
+that batch unrestorable; the 409 names the batch to restore first). A refused
+restore takes back the parents it created (C-18's one `rmdir` outside the
+backups).
+
+A restore that succeeds clears the batch's empty scaffolding and renames its
+manifest to `<trash_id>.restored.json`: the record of what came back, kept,
+never listed, never reused as an id; a second restore of the id is a 409.
+
+- Enforced by: `tests/test_invariants.py` (the restore is a gated `FILE_WRITES`
+  probe with `restores_path`: C-4's omitted-dry-run sweep, C-5's bytes-kept
+  branch, C-18's never-unlink sweep with the record kept and the scaffolding
+  gone, the refused rename over `RENAMERS`; `::test_a_restore_is_swept` is its
+  canary), `tests/test_config_trash.py` (the round trip byte-identical for a
+  file, a dir and a symlink, the inode kept; occupied as a file, a dir and a
+  dangling symlink, and created during validation; every manifest and tree
+  damage; the sha mismatch the listing cannot see; the refused paths; the
+  parents; a restored id), `tests/integration/test_live.py::TestConfigTrash`
+  (the inode kept on the rig; a validated `packages/` member restored with the
+  config valid)
 
 ---
 

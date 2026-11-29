@@ -2018,3 +2018,132 @@ class TestConfigRm:
         finally:
             _write_config_file(companion_url, auth_headers, "configuration.yaml", original)
             _drop("hactl_rm_pkgs", "hactl_rm_num")
+
+
+def _restore(companion_url: str, auth_headers: dict[str, str], trash_id: str, *, apply: bool) -> requests.Response:
+    body: dict[str, object] = {"trash_id": trash_id}
+    if apply:
+        body["dry_run"] = False
+    return requests.post(f"{companion_url}/v1/config/trash/restore", json=body, headers=auth_headers, timeout=90)
+
+
+def _listed(companion_url: str, auth_headers: dict[str, str], trash_id: str) -> list[dict[str, object]]:
+    r = requests.get(f"{companion_url}/v1/config/trash", headers=auth_headers, timeout=30)
+    assert r.status_code == 200, r.text
+    return [row for row in r.json()["batches"] if row["trash_id"] == trash_id]
+
+
+class TestConfigTrash:
+    """The way back out of the trash against real HA: its filesystem, its check_config, its include loader."""
+
+    def test_rm_then_restore_puts_back_the_same_inodes_and_bytes(
+        self, companion_url: str, auth_headers: dict[str, str], _ha_ready: None
+    ) -> None:
+        files = {"hactl_tr_tree/notes.txt": "notes\n", "hactl_tr_tree/sub/data.yaml": "a: 1\n"}
+        _seed_files(files)
+        survey = (
+            "import os, json, hashlib\n"
+            "rows = {}\n"
+            "for d, _, names in os.walk('/config/hactl_tr_tree'):\n"
+            "    for n in names:\n"
+            "        p = os.path.join(d, n)\n"
+            "        rows[os.path.relpath(p, '/config')] = [os.lstat(p).st_ino,"
+            " hashlib.sha256(open(p, 'rb').read()).hexdigest()]\n"
+            "print(json.dumps(rows, sort_keys=True))\n"
+        )
+        try:
+            before = json.loads(_in_companion(survey))
+            assert sorted(before) == sorted(files), before
+            r = _rm(companion_url, auth_headers, "hactl_tr_tree", apply=True)
+            assert r.status_code == 200, r.text
+            moved = r.json()
+            listed = _listed(companion_url, auth_headers, moved["trash_id"])
+            assert len(listed) == 1 and listed[0]["occupied"] is False and "problem" not in listed[0], listed
+
+            dry = _restore(companion_url, auth_headers, moved["trash_id"], apply=False)
+            assert dry.status_code == 200 and dry.json()["status"] == "dry_run", dry.text
+            assert _read_config_file(companion_url, auth_headers, "hactl_tr_tree/notes.txt") is None
+
+            r = _restore(companion_url, auth_headers, moved["trash_id"], apply=True)
+            assert r.status_code == 200, r.text
+            body = r.json()
+            assert body["status"] == "restored" and body["restored"] == sorted(files), body
+            assert body["loaded"] is False and body["validated"] is False, body
+            assert json.loads(_in_companion(survey)) == before, "the restore copied, or changed bytes"
+            kept = _in_companion(
+                "import os\n"
+                f"print(os.path.lexists('/config/{moved['trash']}'),"
+                f" os.path.isfile('/config/{moved['trash']}.restored.json'))\n"
+            )
+            assert kept.split() == ["False", "True"], f"scaffolding left or record missing: {kept}"
+            assert _listed(companion_url, auth_headers, moved["trash_id"]) == []
+            again = _restore(companion_url, auth_headers, moved["trash_id"], apply=True)
+            assert again.status_code == 409 and "restored already" in again.text, again.text
+        finally:
+            _drop("hactl_tr_tree")
+
+    def test_restoring_a_package_member_is_validated_and_the_config_valid(
+        self, companion_url: str, auth_headers: dict[str, str], ha_url: str, ha_token: str, _ha_ready: None
+    ) -> None:
+        """A validated restore against HA's own check_config: refused while it breaks the config, then accepted.
+
+        `initial.yaml` holds an `initial` outside `min`..`max`, which HA reports
+        (as a warning under "valid", D-7). Removing it removes a problem, so the
+        removal passes; restoring it adds the problem back, so the restore is
+        moved back into the trash. Once `max` admits the value, the same restore
+        passes validated and check_config names nothing of the package.
+        """
+        original = _read_config_file(companion_url, auth_headers, "configuration.yaml")
+        assert original is not None
+        assert "\nhomeassistant:" not in "\n" + original, "the rig config already has a homeassistant: block"
+        _seed_files(
+            {
+                "hactl_tr_pkgs/hactl_tr.yaml": "input_number:\n  hactl_tr_num: !include_dir_named ../hactl_tr_num\n",
+                "hactl_tr_num/min.yaml": "0\n",
+                "hactl_tr_num/max.yaml": "10\n",
+                "hactl_tr_num/name.yaml": "Hactl TR\n",
+            }
+        )
+        wired = original.rstrip("\n") + "\nhomeassistant:\n  packages: !include_dir_named hactl_tr_pkgs\n"
+
+        def _hactl_lines() -> list[str]:
+            r = requests.post(
+                f"{ha_url}/api/config/core/check_config",
+                headers={"Authorization": f"Bearer {ha_token}"},
+                timeout=90,
+            )
+            assert r.status_code == 200, r.text
+            answer = r.json()
+            text = f"{answer.get('errors') or ''}\n{answer.get('warnings') or ''}"
+            return [line for line in text.splitlines() if "hactl_tr" in line]
+
+        try:
+            r = _write_config_file(companion_url, auth_headers, "configuration.yaml", wired)
+            assert r.status_code == 200, f"HA rejected the probe package: {r.text}"
+            _seed_files({"hactl_tr_num/initial.yaml": "50\n"})
+            assert _hactl_lines(), "HA accepted an initial outside min..max: the probe no longer breaks anything"
+
+            r = _rm(companion_url, auth_headers, "hactl_tr_num/initial.yaml", apply=True)
+            assert r.status_code == 200, f"removing a problem was refused: {r.text}"
+            moved = r.json()
+            assert moved["loaded"] is True and moved["validated"] is True, moved
+            assert _hactl_lines() == []
+
+            dry = _restore(companion_url, auth_headers, moved["trash_id"], apply=False)
+            assert dry.status_code == 200 and dry.json()["loaded"] is True, dry.text
+
+            r = _restore(companion_url, auth_headers, moved["trash_id"], apply=True)
+            assert r.status_code == 400, f"a restore that breaks the config was not refused: {r.text}"
+            assert "Moved back into the trash" in r.text, r.text
+            assert _read_config_file(companion_url, auth_headers, "hactl_tr_num/initial.yaml") is None
+            assert len(_listed(companion_url, auth_headers, moved["trash_id"])) == 1
+
+            _seed_files({"hactl_tr_num/max.yaml": "100\n"})
+            r = _restore(companion_url, auth_headers, moved["trash_id"], apply=True)
+            assert r.status_code == 200, r.text
+            assert r.json()["validated"] is True, r.text
+            assert _read_config_file(companion_url, auth_headers, "hactl_tr_num/initial.yaml") == "50\n"
+            assert _hactl_lines() == [], "the restored config is not valid per HA"
+        finally:
+            _write_config_file(companion_url, auth_headers, "configuration.yaml", original)
+            _drop("hactl_tr_pkgs", "hactl_tr_num")

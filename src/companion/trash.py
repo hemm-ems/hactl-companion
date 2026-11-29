@@ -14,8 +14,11 @@ it shares the hidden root the C-5 backups already use, so the trash is the
 backup a removal leaves behind (C-5 accepts it as such).
 
 There is no automatic expiry (decided 2026-11-29: a delete that disappears on
-a timer is a surprise). Restoring is :func:`move_back` for the rollback today,
-and ``config trash restore`` later.
+a timer is a surprise). :func:`move_back` undoes a removal whose validation
+failed; ``POST /v1/config/trash/restore`` (D-8, C-20) undoes a finished one,
+through :func:`plan_restore`, :func:`put_back` and :func:`close_restore`. A
+restored batch leaves its manifest behind as ``<trash_id>.restored.json``:
+renamed, never unlinked.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import stat
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -32,11 +36,15 @@ from pathlib import Path
 from typing import Any
 
 from companion.backups import BACKUP_DIRNAME
-from companion.pathguard import DENIED_DIRS, is_denied
+from companion.pathguard import DENIED_DIRS, confine_leaf, is_denied, is_denied_path
 from companion.paths import hactl_dir
 
 TRASH_DIRNAME = "trash"
 MANIFEST_SUFFIX = ".manifest.json"
+#: What a restored batch's manifest is renamed to (D-8): the record that it was restored.
+RESTORED_SUFFIX = ".restored.json"
+#: Every trash id :func:`_claim_batch` mints, and nothing else: a timestamp, ``-n`` on a collision.
+TRASH_ID_RE = re.compile(r"(\d{8}T\d{6}Z)(?:-(\d{1,3}))?")
 
 #: The removal cap (decided 2026-11-29): a directory holding more is refused,
 #: naming both numbers. Tunable; the walk stops counting just past either.
@@ -63,7 +71,7 @@ ROOT_DIRS: frozenset[str] = frozenset({"deps", "custom_components", "www", "blue
 class RefusedError(Exception):
     """The path may not be moved; nothing has been. ``status`` is the HTTP answer."""
 
-    def __init__(self, message: str, status: int = 409) -> None:
+    def __init__(self, message: str, status: int = 409) -> None:  # 404 and 503 too
         super().__init__(message)
         self.status = status
         # The answer reads this, never ``str(exc)``: a message this module wrote, not a traceback.
@@ -244,7 +252,10 @@ def _claim_batch(root: Path) -> tuple[str, Path]:
     for n in range(1, 1000):
         trash_id = stamp if n == 1 else f"{stamp}-{n}"
         directory = parent / trash_id
-        if directory.with_name(trash_id + MANIFEST_SUFFIX).exists():
+        # A restored batch keeps its id: its record must never be overwritten by a new batch's.
+        if any(
+            os.path.lexists(directory.with_name(trash_id + suffix)) for suffix in (MANIFEST_SUFFIX, RESTORED_SUFFIX)
+        ):
             continue
         try:
             directory.mkdir()
@@ -319,24 +330,30 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _manifest_rows(batch: Batch, root: Path) -> Iterator[dict[str, Any]]:
-    """One row per moved entry, read from where it now lives (the bytes really in the trash)."""
+def _manifest_rows(batch: Batch, root: Path, *, hashes: bool = True) -> Iterator[dict[str, Any]]:
+    """One row per moved entry, read from where it now lives (the bytes really in the trash).
+
+    Without ``hashes`` a file's row carries no ``sha256``: the cheap form the
+    trash listing compares (presence, kind, size).
+    """
     rel = os.path.relpath(batch.source, root)
     if batch.dest.is_symlink() or not batch.dest.is_dir():
-        yield _row(rel, batch.dest)
+        yield _row(rel, batch.dest, hashes=hashes)
         return
     for walk_root, dirs, files in os.walk(batch.dest):
         dirs.sort()
         names = sorted(files) + [d for d in dirs if os.path.islink(os.path.join(walk_root, d))]
         for name in names:
             path = Path(walk_root) / name
-            yield _row(os.path.join(rel, os.path.relpath(path, batch.dest)), path)
+            yield _row(os.path.join(rel, os.path.relpath(path, batch.dest)), path, hashes=hashes)
 
 
-def _row(rel: str, path: Path) -> dict[str, Any]:
+def _row(rel: str, path: Path, *, hashes: bool = True) -> dict[str, Any]:
     info = os.lstat(path)
     if stat.S_ISLNK(info.st_mode):
         return {"path": rel, "size": info.st_size, "symlink": os.readlink(path)}
+    if not hashes:
+        return {"path": rel, "size": info.st_size}
     return {"path": rel, "size": info.st_size, "sha256": _sha256(path)}
 
 
@@ -354,3 +371,384 @@ def write_manifest(batch: Batch, root: Path, **fields: Any) -> list[dict[str, An
     tmp.write_text(json.dumps(document, indent=2, sort_keys=False) + "\n", encoding="utf-8")
     os.replace(tmp, batch.manifest)
     return rows
+
+
+# ---------------------------------------------------------------------------
+# The way back: listing the trash and restoring a batch (D-8, C-20)
+# ---------------------------------------------------------------------------
+
+_KINDS = frozenset({"file", "dir", "symlink"})
+
+
+def is_trash_id(value: str) -> bool:
+    """True if ``value`` is a trash id :func:`_claim_batch` could have minted; never a path."""
+    return TRASH_ID_RE.fullmatch(value) is not None
+
+
+def _id_order(trash_id: str) -> tuple[str, int]:
+    """Sort key: the timestamp, then the collision suffix as a number (``-10`` after ``-9``)."""
+    match = TRASH_ID_RE.fullmatch(trash_id)
+    assert match is not None
+    return match.group(1), int(match.group(2) or 1)
+
+
+def _trash_dir(root: Path) -> Path | None:
+    """The trash directory, resolved and confined to ``root``; None when there is none yet.
+
+    The ``realpath`` + ``startswith`` shape CodeQL models: every path below is
+    built from the value this returns.
+    """
+    trash = os.path.realpath(trash_root(root))
+    if not trash.startswith(str(root) + os.sep):
+        raise RefusedError(f"{BACKUP_DIRNAME}/{TRASH_DIRNAME} resolves outside the config directory")
+    return Path(trash) if os.path.isdir(trash) else None
+
+
+def _batch_dir(trash: Path, trash_id: str) -> Path:
+    directory = os.path.normpath(os.path.join(trash, trash_id))
+    if not directory.startswith(str(trash) + os.sep):
+        raise RefusedError(f"{trash_id} is not a trash id", status=400)
+    return Path(directory)
+
+
+@dataclass
+class Stored:
+    """One batch in the trash, as its manifest describes it; ``problem`` when it cannot be trusted."""
+
+    trash_id: str
+    directory: Path  # .hactl_backups/trash/<trash_id>, resolved
+    problem: str | None = None
+    readable: bool = False  # the manifest parsed; the fields below are its content
+    rel: str = ""
+    kind: str = ""
+    created: str = ""
+    loaded: bool = False
+    validated: bool = False
+    entries: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def manifest(self) -> Path:
+        return self.directory.with_name(self.trash_id + MANIFEST_SUFFIX)
+
+    @property
+    def record(self) -> Path:
+        return self.directory.with_name(self.trash_id + RESTORED_SUFFIX)
+
+    @property
+    def source(self) -> Path:
+        """Where the path lives in the batch (confined below the batch directory)."""
+        source = os.path.normpath(os.path.join(self.directory, self.rel))
+        if not source.startswith(str(self.directory) + os.sep):
+            raise RefusedError(f"the manifest of {self.trash_id} names {self.rel}, which does not map into its batch")
+        return Path(source)
+
+    @property
+    def files(self) -> int:
+        return len(self.entries)
+
+    @property
+    def bytes(self) -> int:
+        return sum(row["size"] for row in self.entries)
+
+
+def _parse_manifest(text: str, trash_id: str) -> dict[str, Any]:
+    """The manifest :func:`write_manifest` wrote, checked field by field; ValueError says what is wrong.
+
+    The manifest sits on disk where the File editor can change it, so it is
+    untrusted input: a restore writes where it says.
+    """
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError:
+        raise ValueError("it is not JSON") from None
+    if not isinstance(doc, dict):
+        raise ValueError("it is not a JSON object")
+    if doc.get("trash_id") != trash_id:
+        raise ValueError(f"it names trash id {doc.get('trash_id')!r}")
+    rel = doc.get("path")
+    if not isinstance(rel, str) or not rel or os.path.normpath(rel) != rel:
+        raise ValueError("its path is not a normalized relative path")
+    if doc.get("kind") not in _KINDS:
+        raise ValueError(f"its kind is {doc.get('kind')!r}")
+    for name in ("loaded", "validated"):
+        if not isinstance(doc.get(name), bool):
+            raise ValueError(f"its {name} is not a boolean")
+    if not isinstance(doc.get("created"), str):
+        raise ValueError("its created is not a string")
+    entries = doc.get("entries")
+    if not isinstance(entries, list):
+        raise ValueError("its entries are not a list")
+    for row in entries:
+        if not isinstance(row, dict) or not isinstance(row.get("path"), str):
+            raise ValueError("an entry has no path")
+        where = row["path"]
+        inside = where == rel if doc["kind"] != "dir" else where.startswith(rel + "/")
+        if not inside or os.path.normpath(where) != where:
+            raise ValueError(f"entry {where!r} is not inside {rel}")
+        size = row.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            raise ValueError(f"entry {where} has no size")
+        digests = [key for key in ("sha256", "symlink") if isinstance(row.get(key), str)]
+        if len(digests) != 1 or set(row) != {"path", "size", digests[0]}:
+            raise ValueError(f"entry {where} needs exactly one of sha256 or symlink")
+    if doc["kind"] != "dir" and len(entries) != 1:
+        raise ValueError(f"a {doc['kind']} lists {len(entries)} entries")
+    if doc["kind"] != "dir" and ("symlink" in entries[0]) != (doc["kind"] == "symlink"):
+        raise ValueError(f"a {doc['kind']}'s entry has the other kind's digest")
+    return doc
+
+
+def read_stored(trash: Path, trash_id: str) -> Stored:
+    """The batch ``trash_id`` with its manifest read; a problem recorded, never raised."""
+    found = Stored(trash_id=trash_id, directory=_batch_dir(trash, trash_id))
+    if not os.path.lexists(found.manifest):
+        found.problem = "it has no manifest, so where it came from is unknown; restore it by hand"
+        return found
+    try:
+        with open(found.manifest, encoding="utf-8") as stream:
+            doc = _parse_manifest(stream.read(), trash_id)
+    except (OSError, UnicodeDecodeError):
+        found.problem = "its manifest cannot be read; restore it by hand"
+        return found
+    except ValueError as exc:
+        found.problem = f"its manifest cannot be trusted ({exc}); restore it by hand"
+        return found
+    found.readable = True
+    found.rel = doc["path"]
+    found.kind = doc["kind"]
+    found.created = doc["created"]
+    found.loaded = doc["loaded"]
+    found.validated = doc["validated"]
+    found.entries = sorted(doc["entries"], key=lambda row: row["path"])
+    return found
+
+
+def restore_target(root: Path, rel: str) -> Path:
+    """Where a restore of ``rel`` writes, checked as a removal would check it now; RefusedError if never.
+
+    The parent is confined (:func:`pathguard.confine_leaf`) and must resolve to
+    itself: the removal recorded the path with its parent resolved, so a
+    symlink in it now would land the restore somewhere else.
+    """
+    try:
+        target = confine_leaf(root, rel)
+    except ValueError:
+        raise RefusedError(f"{rel} is not a path inside the config directory") from None
+    if os.path.relpath(target, root) != rel:
+        raise RefusedError(f"a parent of {rel} is a symlink now; the restore would land somewhere else")
+    if is_denied_path(target, root):
+        raise RefusedError(f"{rel} is denied (the path guard: secrets.yaml, .storage)")
+    if reason := refusal_reason(rel):
+        raise RefusedError(reason)
+    return target
+
+
+def _disagreement(stored: Stored, root: Path, *, hashes: bool) -> str | None:
+    """How the batch on disk differs from its manifest, or None (sha256 compared only with ``hashes``)."""
+    try:
+        source = stored.source
+    except RefusedError as exc:
+        return exc.reason
+    if os.path.islink(stored.directory) or not os.path.isdir(stored.directory):
+        return f"its batch directory {stored.trash_id} is missing or not a directory"
+    if not os.path.lexists(source):
+        return f"{stored.rel} is missing from the batch"
+    info = os.lstat(source)
+    if _kind(info.st_mode) != stored.kind:
+        return (
+            f"{stored.rel} is a {_kind(info.st_mode) or 'special file'} in the batch, the manifest says {stored.kind}"
+        )
+    batch = Batch(trash_id=stored.trash_id, directory=stored.directory, source=root / stored.rel, dest=source)
+    try:
+        found = list(_manifest_rows(batch, root, hashes=hashes))
+    except OSError as exc:
+        return f"the batch cannot be read ({errno.errorcode.get(exc.errno or 0, 'OSError')})"
+    want = {row["path"]: row for row in stored.entries}
+    have = {row["path"]: row for row in found}
+    differences = [f"{path} is missing" for path in sorted(want.keys() - have.keys())]
+    differences += [f"{path} is not in the manifest" for path in sorted(have.keys() - want.keys())]
+    for path in sorted(want.keys() & have.keys()):
+        expected, actual = want[path], have[path]
+        if ("symlink" in expected) != ("symlink" in actual):
+            differences.append(f"{path} changed kind")
+        elif expected["size"] != actual["size"]:
+            differences.append(f"{path} changed size")
+        elif expected.get("symlink", actual.get("symlink")) != actual.get("symlink"):
+            differences.append(f"{path} points somewhere else")
+        elif hashes and "sha256" in expected and expected["sha256"] != actual["sha256"]:
+            differences.append(f"{path} changed content (sha256)")
+    if not differences:
+        return None
+    more = f" (and {len(differences) - 1} more)" if len(differences) > 1 else ""
+    return f"the trash disagrees with its manifest: {differences[0]}{more}; restore it by hand"
+
+
+def _stored_ids(trash: Path) -> list[str]:
+    """Every trash id with a batch directory or a manifest, newest first."""
+    ids: set[str] = set()
+    for entry in os.scandir(trash):
+        name = entry.name
+        if name.endswith(MANIFEST_SUFFIX):
+            name = name[: -len(MANIFEST_SUFFIX)]
+        elif not entry.is_dir(follow_symlinks=False) and not entry.is_symlink():
+            continue
+        if is_trash_id(name):
+            ids.add(name)
+    return sorted(ids, key=_id_order, reverse=True)
+
+
+def list_batches(root: Path) -> list[dict[str, Any]]:
+    """``GET /v1/config/trash``: every batch, newest first, a damaged one with its ``problem``."""
+    trash = _trash_dir(root)
+    if trash is None:
+        return []
+    rows: list[dict[str, Any]] = []
+    for trash_id in _stored_ids(trash):
+        stored = read_stored(trash, trash_id)
+        row: dict[str, Any] = {"trash_id": trash_id, "trash": os.path.relpath(stored.directory, root)}
+        if stored.readable:
+            row |= {
+                "moved_at": stored.created,
+                "path": stored.rel,
+                "kind": stored.kind,
+                "files": stored.files,
+                "bytes": stored.bytes,
+                "loaded": stored.loaded,
+                "validated": stored.validated,
+            }
+            try:
+                row["occupied"] = os.path.lexists(restore_target(root, stored.rel))
+            except RefusedError as exc:
+                stored.problem = f"its manifest names a path a restore may not write ({exc.reason})"
+            else:
+                stored.problem = _disagreement(stored, root, hashes=False)
+        if stored.problem is not None:
+            row["problem"] = stored.problem
+        rows.append(row)
+    return rows
+
+
+@dataclass
+class RestorePlan:
+    """A restore every check has passed: what moves from where to where, and what is created for it."""
+
+    stored: Stored
+    source: Path  # in the batch
+    target: Path  # the original path
+    recreate: list[Path]  # missing ancestors of the target, outermost first
+
+    @property
+    def restored(self) -> list[str]:
+        return [row["path"] for row in self.stored.entries]
+
+
+def _missing_ancestors(root: Path, rel: str, target: Path) -> list[Path]:
+    """The target's ancestors that do not exist, outermost first; RefusedError for one that is not a directory."""
+    missing: list[Path] = []
+    for ancestor in reversed(target.parents):
+        if ancestor == root or root not in ancestor.parents:
+            continue
+        if missing or not os.path.lexists(ancestor):
+            missing.append(ancestor)
+        elif os.path.islink(ancestor) or not os.path.isdir(ancestor):
+            raise RefusedError(
+                f"{os.path.relpath(ancestor, root)} is not a directory now; {rel} cannot go back into it"
+            )
+    return missing
+
+
+def plan_restore(root: Path, trash_id: str) -> RestorePlan:
+    """Every check ``POST /v1/config/trash/restore`` makes, dry run and apply alike; RefusedError if any fails.
+
+    The bytes are compared last, sha256 included, because that is the one check
+    that reads every file.
+    """
+    trash = _trash_dir(root)
+    directory = _batch_dir(trash or trash_root(root), trash_id)
+    stored = Stored(trash_id=trash_id, directory=directory)
+    if trash is None or not (os.path.lexists(directory) or os.path.lexists(stored.manifest)):
+        if trash is not None and os.path.lexists(stored.record):
+            raise RefusedError(f"{trash_id} was restored already ({os.path.relpath(stored.record, root)})")
+        raise RefusedError(f"no trash batch {trash_id}", status=404)
+    stored = read_stored(trash, trash_id)
+    if stored.problem is not None:
+        raise RefusedError(f"{trash_id} cannot be restored: {stored.problem}")
+    target = restore_target(root, stored.rel)
+    for row in stored.entries:
+        if row["path"] != stored.rel and (reason := refusal_reason(row["path"])):
+            raise RefusedError(f"{trash_id} holds a path a removal refuses: {reason}")
+    if os.path.lexists(target):
+        raise RefusedError(
+            f"{stored.rel} exists again; a restore never overwrites. Move it away first, or keep it and leave "
+            f"{trash_id} in the trash"
+        )
+    recreate = _missing_ancestors(root, stored.rel, target)
+    if recreate:
+        missing = {os.path.relpath(path, root) for path in recreate}
+        for other in _stored_ids(trash):
+            held = read_stored(trash, other) if other != trash_id else None
+            if held is not None and held.readable and held.rel in missing:
+                raise RefusedError(
+                    f"{held.rel}, which {stored.rel} goes back into, is in the trash as {other}; restore {other} first"
+                )
+    if problem := _disagreement(stored, root, hashes=True):
+        raise RefusedError(f"{trash_id} cannot be restored: {problem}")
+    return RestorePlan(stored=stored, source=stored.source, target=target, recreate=recreate)
+
+
+def _remove_created(created: list[Path]) -> None:
+    """Take away the directories a refused restore created, innermost first; ``rmdir`` only, so empty only."""
+    for directory in reversed(created):
+        try:
+            os.rmdir(directory)
+        except OSError:
+            return
+
+
+def put_back(plan: RestorePlan) -> list[Path]:
+    """Create the missing parents and move the path back with one ``os.rename``; on any failure, refuse.
+
+    Returns the directories it created. ``lexists`` is asked again right before
+    the rename, since the checks ran before a ``check_config`` that may have
+    taken seconds: POSIX ``rename`` would replace a file there silently.
+    Nothing has changed when this raises.
+    """
+    rel = plan.stored.rel
+    created: list[Path] = []
+    try:
+        for directory in plan.recreate:
+            os.mkdir(directory)
+            created.append(directory)
+        if os.path.lexists(plan.target):
+            raise RefusedError(f"{rel} exists again; a restore never overwrites; nothing restored")
+        os.rename(plan.source, plan.target)
+    except RefusedError:
+        _remove_created(created)
+        raise
+    except OSError as exc:
+        _remove_created(created)
+        name = errno.errorcode.get(exc.errno or 0, "OSError")
+        raise RefusedError(f"{rel} could not be moved back: {name}: {exc.strerror}; nothing restored") from exc
+    return created
+
+
+def take_back(plan: RestorePlan, created: list[Path]) -> None:
+    """Undo :func:`put_back`: the path goes back into its batch, the created parents away. Raises OSError."""
+    if os.path.lexists(plan.source):
+        raise OSError(errno.EEXIST, f"{plan.source} exists in the batch again")
+    os.rename(plan.target, plan.source)
+    _remove_created(created)
+
+
+def close_restore(plan: RestorePlan) -> Path:
+    """After a restore: the empty batch scaffolding away (``rmdir``), the manifest renamed to the record.
+
+    Never an unlink (C-18): the manifest becomes ``<trash_id>.restored.json``,
+    which no batch id is minted over (:func:`_claim_batch`). Returns the record.
+    """
+    _prune_empty(plan.source.parent, plan.stored.directory)
+    record = plan.stored.record
+    if os.path.lexists(record):
+        raise OSError(errno.EEXIST, f"{record} exists")
+    os.rename(plan.stored.manifest, record)
+    return record

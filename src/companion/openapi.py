@@ -140,6 +140,156 @@ _CONFIG_RM_DESC = (
     "removal, and a path Home Assistant does not load moves without validation, so an already-broken config "
     "never blocks cleanup."
 )
+# `GET /v1/config/trash` and `POST /v1/config/trash/restore` (hactl #201 PR 2, C-18, C-20, D-8).
+_TRASH_ID_DESC = "The batch: a UTC timestamp (`20261129T143012Z`, `-2`, `-3`... on a collision)."
+_TRASH_DIR_DESC = (
+    "The batch's directory, config-relative (`.hactl_backups/trash/<trash_id>`); the path sits under it at its "
+    "original relative path, and `<trash>.manifest.json` beside it is the manifest."
+)
+_TRASH_PATH_DESC = "The original path, config-relative: where the removal took it from and a restore puts it back."
+_TRASH_LOADED_DESC = (
+    "True when the restore runs `check_config` before and after the move back and returns the path to the trash "
+    "when the move adds an error or warning line, or when the check cannot run: the removal was validated (the "
+    "manifest's `validated`), or Home Assistant would load the path now (a plain `!include` target, or a `*.yaml` "
+    "an `!include_dir_*` tree reaches)."
+)
+_TRASH_BATCH_SCHEMA = {
+    "type": "object",
+    "required": ["trash_id", "trash"],
+    "properties": {
+        "trash_id": {"type": "string", "description": _TRASH_ID_DESC},
+        "trash": {"type": "string", "description": _TRASH_DIR_DESC},
+        "moved_at": {
+            "type": "string",
+            "description": "When the removal moved it, ISO 8601 UTC (the manifest's `created`).",
+        },
+        "path": {"type": "string", "description": _TRASH_PATH_DESC},
+        "kind": {"type": "string", "enum": ["file", "dir", "symlink"], "description": _TREE_KIND_DESC},
+        "files": {"type": "integer", "description": "Entries the manifest lists (regular files and symlinks)."},
+        "bytes": {"type": "integer", "description": "Their sizes summed."},
+        "loaded": {
+            "type": "boolean",
+            "description": "The removal's `loaded`: Home Assistant loaded the path through `!include_dir_*` then.",
+        },
+        "validated": {
+            "type": "boolean",
+            "description": "The removal's `validated`: `check_config` ran before and after the move.",
+        },
+        "occupied": {
+            "type": "boolean",
+            "description": (
+                "True when something exists at the original path again (a file, directory or symlink, dangling "
+                "or not): a restore refuses (409) and never overwrites."
+            ),
+        },
+        "problem": {
+            "type": "string",
+            "description": (
+                "Present only when the batch is damaged, and then a restore refuses (409): no manifest, a "
+                "manifest that cannot be read or names a path a restore may not write, or a manifest that "
+                "disagrees with the disk (an entry missing, added, of another kind or size). The listing "
+                "compares presence, kind and size; a restore compares every sha256 too. With an unreadable "
+                "manifest only `trash_id`, `trash` and `problem` are present; the batch is still listed, never "
+                "hidden, so it can be restored by hand."
+            ),
+        },
+    },
+}
+_CONFIG_TRASH_SCHEMA = {
+    "type": "object",
+    "required": ["batches"],
+    "properties": {
+        "batches": {
+            "type": "array",
+            "description": "Every batch in the trash, newest first. A restored batch is no longer listed.",
+            "items": _TRASH_BATCH_SCHEMA,
+        },
+    },
+}
+_CONFIG_TRASH_DESC = (
+    "Lists what `DELETE /v1/config/file` moved into `.hactl_backups/trash/`, read from each batch's manifest. "
+    "Read-only. There is no automatic expiry: a batch stays until it is restored (or, later, emptied). A name in "
+    "the trash that is not a trash id is not a batch and is not listed."
+)
+_TRASH_RESTORE_SCHEMA = {
+    "type": "object",
+    "required": ["status", "trash_id", "trash", "path", "kind", "files", "bytes", "restored", "recreated", "loaded"],
+    "properties": {
+        "status": {"type": "string", "enum": ["dry_run", "restored"]},
+        "trash_id": {"type": "string", "description": _TRASH_ID_DESC},
+        "trash": {"type": "string", "description": _TRASH_DIR_DESC},
+        "path": {"type": "string", "description": _TRASH_PATH_DESC},
+        "kind": {"type": "string", "enum": ["file", "dir", "symlink"], "description": _TREE_KIND_DESC},
+        "files": {"type": "integer", "description": "How many entries come back (regular files and symlinks)."},
+        "bytes": {"type": "integer", "description": "Their sizes summed."},
+        "restored": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "Every entry that comes back (dry run: would come back), at its original config-relative path, "
+                "sorted. The same list in the dry run as on apply, and the removal's `moved`."
+            ),
+        },
+        "recreated": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "Directories above `path` that no longer exist and are (dry run: would be) created again, "
+                "config-relative, outermost first. Only the original path's own ancestors are ever created. "
+                "Usually empty."
+            ),
+        },
+        "loaded": {"type": "boolean", "description": _TRASH_LOADED_DESC},
+        "validated": {
+            "type": "boolean",
+            "description": (
+                "Apply only: true when `check_config` ran before and after the move back and the move added no "
+                "error or warning line (one already there does not count). False when it did not run (`loaded` "
+                "false, or no validator in this deployment). A failed check never reaches this field: the path "
+                "goes back into the trash and the answer is a 400 naming the new lines, or a 503 when the check "
+                "could not run."
+            ),
+        },
+    },
+}
+_TRASH_RESTORE_BODY = {
+    "content": {
+        "application/json": {
+            "schema": {
+                "type": "object",
+                "required": ["trash_id"],
+                "properties": {
+                    "trash_id": {
+                        "type": "string",
+                        "description": "The batch to restore, as `GET /v1/config/trash` lists it.",
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "A JSON boolean; anything else is a 400.",
+                    },
+                },
+            },
+        },
+    },
+    "required": True,
+}
+_TRASH_RESTORE_DESC = (
+    "Moves a trash batch back to its original path with one `os.rename`. Dry run by default (C-4); the dry run "
+    "makes every check the apply makes (sha256 included) and refuses with the same answer, except that it never "
+    "runs `check_config`.\n\n"
+    "Refused, nothing moved: an id that is not a trash id (400); an id with no batch (404); a batch already "
+    "restored (409); something at the original path again (409, never overwritten: C-20); a batch without a "
+    "readable manifest, or whose bytes disagree with it (409; restore it by hand); a parent of the original path "
+    "that is now a file or a symlink, or that another trash batch holds (409, naming the batch to restore first); "
+    "an original path or entry the removal would refuse now (409: the path guard, Home Assistant's own files, "
+    "`hactl/`); an unreadable `configuration.yaml` (409); a rename the filesystem refuses (409). A missing parent "
+    "directory is created again, and only the original path's own ancestors are (`recreated`). When `loaded`, "
+    "`check_config` runs before and after the move back: an error or warning line the move added returns the path "
+    "to the trash (400, naming the lines), and so does a check that cannot run (503; before the move, nothing "
+    "moves). After a restore the empty batch directory is removed (`rmdir`) and the manifest is renamed to "
+    "`<trash_id>.restored.json`, never deleted (C-18)."
+)
 _RELATED_ENTITY_SCHEMA = {
     "type": "object",
     "required": ["entity_id", "stale", "related", "stale_refs"],
@@ -1109,6 +1259,19 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
             },
         ],
         "response_schema": _CONFIG_TREE_SCHEMA,
+    },
+    ("GET", "/v1/config/trash"): {
+        "summary": "List the trash: what removals moved, newest first",
+        "description": _CONFIG_TRASH_DESC,
+        "tags": ["config"],
+        "response_schema": _CONFIG_TRASH_SCHEMA,
+    },
+    ("POST", "/v1/config/trash/restore"): {
+        "summary": "Move a trash batch back to its original path (dry-run or apply)",
+        "description": _TRASH_RESTORE_DESC,
+        "tags": ["config"],
+        "requestBody": _TRASH_RESTORE_BODY,
+        "response_schema": _TRASH_RESTORE_SCHEMA,
     },
     # Related graph
     ("GET", "/v1/related/entity"): {
