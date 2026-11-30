@@ -8,6 +8,8 @@ input_datetime, counter, timer, schedule) via their per-domain YAML files, and
 
 from __future__ import annotations
 
+import asyncio
+import os
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
@@ -17,6 +19,7 @@ from aiohttp import web
 from ruamel.yaml import YAML
 
 from companion import core_api, registry
+from companion.params import parse_bool_param
 from companion.surgical import Edit, read_source, save_entry, write_fields
 from companion.wiring import DomainFile, readable_domain_files, require_wired_target, wired_target_or_default
 
@@ -58,7 +61,7 @@ STORAGE_DIR = registry.STORAGE_DIR
 #: `source` field on the response.
 STORAGE_CONTENT_HEADER = (
     "# source: storage — created in the Home Assistant UI, not in a YAML file.\n"
-    "# Read-only here: helper create/set/delete manage YAML helpers only.\n"
+    "# Not editable as a file: change it in the UI; hactl helper delete removes it through Home Assistant.\n"
 )
 
 
@@ -171,6 +174,59 @@ def _helper_owner(base: str, domain: str, helper_id: str) -> tuple[dict[str, Any
         if helper_id in data:
             return data, entry, source
     return None
+
+
+@dataclass(frozen=True)
+class YamlHelper:
+    """One YAML helper as an address resolved to it: its domain, its key, and the file that defines it."""
+
+    domain: str
+    key: str
+    data: dict[str, Any]
+    entry: DomainFile
+    source: str
+
+
+def _yaml_keys(base: str, helper_id: str, domains: list[str]) -> list[tuple[str, str]]:
+    """Every ``(domain, key)`` among ``domains`` that ``helper_id`` can name as a YAML helper (D-14).
+
+    The same three forms :func:`storage_matches` takes for a UI helper, because
+    a YAML helper is printed in the same ones: the bare key, ``<domain>.<key>``,
+    and the entity_id the entity registry holds for it. The registry comes
+    first: a YAML helper's registry row has platform ``<domain>`` and unique_id
+    ``<key>`` and can be renamed to another entity_id (both verified live), so
+    after a rename ``<domain>.<key>`` is a guess and the registry is the fact.
+    """
+    if "." not in helper_id:
+        return [(domain, helper_id) for domain in domains]
+    keys = [
+        (platform, unique_id)
+        for (platform, unique_id), entity_id in registry.entity_ids_by_unique_id(base).items()
+        if entity_id == helper_id and platform in domains
+    ]
+    prefix, _, rest = helper_id.partition(".")
+    if prefix in domains and rest and (prefix, rest) not in keys:
+        keys.append((prefix, rest))
+    return keys
+
+
+def _yaml_helpers(base: str, helper_id: str, domain: str | None) -> list[YamlHelper]:
+    """The YAML helpers ``helper_id`` names, at most one per domain, in domain order (D-14)."""
+    domains = [domain] if domain else sorted(ALLOWED_DOMAINS)
+    found: dict[str, YamlHelper] = {}
+    for candidate, key in _yaml_keys(base, helper_id, domains):
+        if candidate in found:
+            continue
+        owner = _helper_owner(base, candidate, key)
+        if owner is not None:
+            data, entry, source = owner
+            found[candidate] = YamlHelper(candidate, key, data, entry, source)
+    return [found[candidate] for candidate in sorted(found)]
+
+
+def _rel(base: str, path: Path) -> str:
+    """``path`` relative to the config directory, as every answer names a file."""
+    return os.path.relpath(path.resolve(), Path(base).resolve())
 
 
 def _validate_domain(domain: str) -> None:
@@ -288,21 +344,31 @@ async def get_helper(request: web.Request) -> web.Response:
     are addressed by entity_id or by their collection id, and come back with
     ``source: storage`` and a rendered, read-only definition. Listing a helper
     and then refusing to show it was a contradiction inside one command family.
+    A YAML helper is found by entity_id too (D-14): ``helper cat
+    input_boolean.x`` answering nothing for a YAML helper was the same
+    contradiction between sources.
     """
     base = request.app["config_base_path"]
     helper_id = request.query.get("id", "")
     if not helper_id:
         raise web.HTTPBadRequest(text="Missing id parameter")
 
-    for domain in sorted(ALLOWED_DOMAINS):
-        owner = _helper_owner(base, domain, helper_id)
-        if owner is not None:
-            data, _entry, _source = owner
-            stream = StringIO()
-            yaml.dump({helper_id: data[helper_id]}, stream)
-            return web.json_response(
-                {"id": helper_id, "domain": domain, "content": stream.getvalue(), "source": "yaml"}
-            )
+    hits = _yaml_helpers(base, helper_id, None)
+    if hits:
+        hit = hits[0]
+        stream = StringIO()
+        yaml.dump({hit.key: hit.data[hit.key]}, stream)
+        entity_ids = registry.entity_ids_by_unique_id(base)
+        return web.json_response(
+            {
+                "id": hit.key,
+                "domain": hit.domain,
+                "path": _rel(base, hit.entry.path),
+                "entity_id": entity_ids.get((hit.domain, hit.key), f"{hit.domain}.{hit.key}"),
+                "content": stream.getvalue(),
+                "source": "yaml",
+            }
+        )
 
     matches = storage_matches(base, helper_id)
     if len(matches) > 1:
@@ -385,7 +451,11 @@ def _refuse_storage_write(base: str, helper_id: str, domain: str | None) -> None
 
 
 def _require_writable(entry: DomainFile, helper_id: str, domain: str) -> None:
-    """Refuse a write to a file whose root is not the domain's own mapping.
+    """Refuse an update to a file whose root is not the domain's own mapping.
+
+    A delete no longer comes here: it removes such an entry through the block
+    removal (D-14, :func:`delete_helper`). An update would have to re-emit the
+    entry nested, which nothing here proves yet.
 
     The read path deliberately reaches further than the write path can follow
     (live-fire #105): an inline domain and a package file both hold real helpers
@@ -412,49 +482,35 @@ def _require_writable(entry: DomainFile, helper_id: str, domain: str) -> None:
     )
 
 
-def _locate_helper(base: str, helper_id: str, domain: str | None) -> tuple[str, dict[str, Any], Path, str]:
-    """Locate the domain file that owns ``helper_id`` for update/delete.
+def _locate_helper(base: str, helper_id: str, domain: str | None) -> YamlHelper:
+    """Locate the YAML helper ``helper_id`` names, for update/delete.
 
     With an explicit ``domain`` only that domain is considered. Without one, all
     domains are scanned. The same slug can legitimately exist in two domains
     (e.g. ``counter.kitchen`` and ``input_boolean.kitchen``), so scanning and
     silently acting on the alphabetically-first match would touch the wrong
     entity — instead the ambiguity is surfaced as a 409 listing the candidates.
+    ``<domain>.<key>`` and a registry entity_id name one domain (D-14).
 
     A storage-backed helper reaching here is refused with 409 naming the
     mechanism, not 404: GET now resolves it, so a bare "not found" from the
     write half of the same family would be the read/write contradiction the
     other way round. There is nothing in a YAML file to edit or delete.
-
-    Returns ``(domain, data_dict, file_path, source_text)``.
     """
     if domain:
         _validate_domain(domain)
-        owner = _helper_owner(base, domain, helper_id)
-        if owner is not None:
-            data, entry, source = owner
-            _require_writable(entry, helper_id, domain)
-            return domain, data, entry.path, source
+    hits = _yaml_helpers(base, helper_id, domain)
+    if not hits:
         _refuse_storage_write(base, helper_id, domain)
-        raise web.HTTPNotFound(text=f"Helper not found: {helper_id} (domain {domain})")
-
-    matches: list[tuple[str, dict[str, Any], Path, str]] = []
-    for candidate in sorted(ALLOWED_DOMAINS):
-        owner = _helper_owner(base, candidate, helper_id)
-        if owner is not None:
-            data, entry, source = owner
-            _require_writable(entry, helper_id, candidate)
-            matches.append((candidate, data, entry.path, source))
-
-    if not matches:
-        _refuse_storage_write(base, helper_id, None)
+        if domain:
+            raise web.HTTPNotFound(text=f"Helper not found: {helper_id} (domain {domain})")
         raise _not_found(helper_id)
-    if len(matches) > 1:
-        domains = ", ".join(candidate for candidate, _, _, _ in matches)
+    if len(hits) > 1:
+        domains = ", ".join(hit.domain for hit in hits)
         raise web.HTTPConflict(
             text=(f"Helper id '{helper_id}' is ambiguous across domains: {domains}. Retry with ?domain=<one of these>.")
         )
-    return matches[0]
+    return hits[0]
 
 
 async def put_helper(request: web.Request) -> web.Response:
@@ -477,26 +533,93 @@ async def put_helper(request: web.Request) -> web.Response:
     if not isinstance(new_body, dict):
         raise web.HTTPBadRequest(text="Helper must be a YAML mapping")
 
-    domain, data, target, source = _locate_helper(base, helper_id, domain_param)
-    data[helper_id] = new_body
-    surgical = save_entry(base, target, data, source, Edit("replace", helper_id), yaml)
-    reload = await core_api.reload_domain(domain)
+    hit = _locate_helper(base, helper_id, domain_param)
+    _require_writable(hit.entry, hit.key, hit.domain)
+    hit.data[hit.key] = new_body
+    surgical = save_entry(base, hit.entry.path, hit.data, hit.source, Edit("replace", hit.key), yaml)
+    reload = await core_api.reload_domain(hit.domain)
     return web.json_response({"status": "applied", **write_fields(surgical), **core_api.reload_fields(reload)})
 
 
 async def delete_helper(request: web.Request) -> web.Response:
-    """DELETE /v1/config/helper?id=<id>[&domain=<domain>] — delete helper."""
+    """DELETE /v1/config/helper?id=<id>[&domain=<domain>][&preview=true] — delete a YAML helper (D-14).
+
+    Wherever the read path finds it. A file whose root is the domain's mapping
+    keeps the entry splice it always had (whole-file fallback flagged
+    ``reformatted``). A file that keeps the helper under a key — the domain
+    written inline in ``configuration.yaml``, or a package — used to answer 409
+    here while ``hactl helper delete``'s preview promised the delete (#230). It
+    now goes through ``DELETE /v1/config/block``'s removal instead: the
+    entry's own lines cut and proven, ``check_config`` before and after,
+    backup first, undone when the cut adds an error. The last helper under its
+    key leaves the key empty, which Home Assistant loads as no helpers
+    (verified live). ``preview=true`` runs every check and writes nothing. It is
+    not ``dry_run``, which defaults to true wherever it is offered (C-4): an
+    entry delete applies when asked, and a client older than the parameter
+    sends a plain DELETE and means it.
+    """
     base = request.app["config_base_path"]
     helper_id = request.query.get("id", "")
     if not helper_id:
         raise web.HTTPBadRequest(text="Missing id parameter")
     domain_param = request.query.get("domain") or None
+    preview = _preview_param(request)
 
-    domain, data, target, source = _locate_helper(base, helper_id, domain_param)
-    del data[helper_id]
-    surgical = save_entry(base, target, data, source, Edit("delete", helper_id), yaml)
-    reload = await core_api.reload_domain(domain)
-    return web.json_response({"status": "deleted", **write_fields(surgical), **core_api.reload_fields(reload)})
+    hit = _locate_helper(base, helper_id, domain_param)
+    answer: dict[str, Any] = {"id": hit.key, "domain": hit.domain, "path": _rel(base, hit.entry.path)}
+
+    if hit.entry.writable:
+        if preview:
+            return web.json_response({"status": "preview", **answer})
+        del hit.data[hit.key]
+        surgical = save_entry(base, hit.entry.path, hit.data, hit.source, Edit("delete", hit.key), yaml)
+        reload = await core_api.reload_domain(hit.domain)
+        return web.json_response(
+            {"status": "deleted", **answer, **write_fields(surgical), **core_api.reload_fields(reload)}
+        )
+
+    # Imported here: blockrm names the helper domains as typed config, so it imports this module.
+    from companion import blockrm, guarded
+    from companion.loadgraph import GraphUnreadableError
+
+    root = Path(base).resolve()
+    try:
+        plan = await asyncio.to_thread(
+            blockrm.plan_entry, root, hit.entry.path.resolve(), [*hit.entry.key_path, hit.key], empty_parent=True
+        )
+    except blockrm.BlockRefusedError as exc:
+        raise _block_refusal(helper_id, exc) from exc
+    except GraphUnreadableError as exc:
+        raise web.HTTPConflict(text=f"Helper '{helper_id}' cannot be deleted: {exc.reason}") from exc
+    answer.update({"lines": [plan.cut.first_line, plan.cut.last_line], "comments": plan.cut.comments})
+    if preview:
+        return web.json_response({"status": "preview", **answer})
+
+    validated, backup = await guarded.apply_block(plan, base)
+    reload = await core_api.reload_domain(hit.domain)
+    return web.json_response(
+        {"status": "deleted", **answer, "validated": validated, "backup": backup, **core_api.reload_fields(reload)}
+    )
+
+
+def _preview_param(request: web.Request) -> bool:
+    """``preview``: absent is False; an unrecognized value is a 400, never read as either answer."""
+    if "preview" not in request.query:
+        return False
+    value = parse_bool_param(request, "preview", default=True)
+    if value is parse_bool_param(request, "preview", default=False):
+        return value
+    raise web.HTTPBadRequest(text="preview must be true or false")
+
+
+def _block_refusal(helper_id: str, exc: Any) -> web.HTTPException:
+    """A block removal's refusal as this route's answer: its own status, its reason (never ``str(exc)``)."""
+    text = f"Helper '{helper_id}' cannot be deleted: {exc.reason}. Nothing was written."
+    if exc.status == 404:
+        return web.HTTPNotFound(text=text)
+    if exc.status == 400:
+        return web.HTTPBadRequest(text=text)
+    return web.HTTPConflict(text=text)
 
 
 routes: list[RouteDef] = [

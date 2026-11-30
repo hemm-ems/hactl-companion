@@ -1282,11 +1282,27 @@ _HELPER_SCHEMA = {
         "id": {
             "type": "string",
             "description": (
-                "The identifier this helper is addressed by: the YAML top-level key when `source` is `yaml`, "
-                "the live entity_id when `source` is `storage`."
+                "The identifier this helper is addressed by: the YAML key when `source` is `yaml` (also when "
+                "it was asked for by entity_id), the live entity_id when `source` is `storage`."
             ),
         },
         "domain": {"type": "string"},
+        "path": {
+            "type": "string",
+            "description": (
+                "`source: yaml` only: the config-relative file that defines the helper — `configuration.yaml` "
+                "for a domain written inline, the package file for one arriving through a package. Its "
+                "presence also says this service previews a delete (`DELETE /v1/config/helper?preview=true`, "
+                "D-14); a client must not send `preview` to a service whose answer lacks it, which would delete."
+            ),
+        },
+        "entity_id": {
+            "type": "string",
+            "description": (
+                "`source: yaml` only: the entity_id the entity registry holds for the helper (it can have been "
+                "renamed), else `<domain>.<id>`."
+            ),
+        },
         "content": {
             "type": "string",
             "description": (
@@ -1298,11 +1314,58 @@ _HELPER_SCHEMA = {
             "type": "string",
             "enum": ["yaml", "storage"],
             "description": (
-                "`yaml` — defined in a helper YAML file this service manages, editable via PUT/DELETE. "
-                "`storage` — created in the Home Assistant UI, readable here but not editable; PUT/DELETE "
-                "answer 409 for it."
+                "`yaml` — defined in a YAML file Home Assistant loads; DELETE removes it wherever it is "
+                "written, PUT only from a file whose root is the domain's mapping. "
+                "`storage` — created in the Home Assistant UI and kept in its `.storage` collection; "
+                "PUT/DELETE answer 409 for it (Home Assistant's own `<domain>/update` and `<domain>/delete` "
+                "change it)."
             ),
         },
+    },
+}
+_HELPER_DELETE_DESC = (
+    "Removes one YAML helper wherever the read path found it (D-14). From a file whose root is the "
+    "domain's mapping (`<domain>: !include <file>`, `!include_dir_merge_named`) the entry is spliced out "
+    "as before, with a whole-file fallback flagged `reformatted`. From a file that keeps the helper under "
+    "a key — the domain written inline in `configuration.yaml`, or a package — it goes through the block "
+    "removal of `DELETE /v1/config/block` (D-11): the entry's own lines are cut and the cut proven, or the "
+    "delete is refused (409, naming why) with nothing written; `check_config` runs before and after "
+    "(D-9), the file is backed up first, and a change that adds an error or warning line is undone. The "
+    "last helper under its domain key leaves that key empty (`timer:`), which Home Assistant loads as no "
+    "helpers (verified against a live instance). The domain is reloaded after the write; Home Assistant "
+    "then removes the entity and its registry entry. `preview=true` makes every check and writes nothing "
+    "and answers `status: preview`; the delete answers `status: deleted`. "
+    "409 for a storage-backed helper, which has no YAML definition (Home Assistant's own "
+    "`<domain>/delete` removes it), and for an id ambiguous across domains without `domain`."
+)
+_HELPER_DELETE_SCHEMA = {
+    "type": "object",
+    "required": ["status"],
+    "properties": {
+        "status": {"type": "string"},
+        "id": {"type": "string", "description": "The helper's YAML key, however it was addressed."},
+        "domain": {"type": "string"},
+        "path": {"type": "string", "description": "The config-relative file the helper is (or was) defined in."},
+        "lines": {
+            "type": "array",
+            "items": {"type": "integer"},
+            "description": (
+                "First and last line (1-based) of the removed span, for a helper kept under a key. Absent "
+                "for a helper at a file's root, which the entry splice removes."
+            ),
+        },
+        "comments": {
+            "type": "integer",
+            "description": "Full-line comments directly above the entry that go with it (with `lines`).",
+        },
+        "validated": {
+            "type": "boolean",
+            "description": ("With `lines`, not on a dry run: true when `check_config` ran before and after the cut."),
+        },
+        "backup": {"type": "string", "description": "With `lines`, not on a preview: the backup's file name."},
+        "reloaded": {"type": "boolean"},
+        "reload_error": {"type": "string", "description": _RELOAD_ERROR_DESC},
+        "reformatted": {"type": "boolean", "description": _REFORMATTED_DESC},
     },
 }
 _WIRING_SCHEMA = {
@@ -1903,8 +1966,10 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
     ("GET", "/v1/config/helper"): {
         "summary": "Get single helper definition",
         "description": (
-            "Resolves both sources: a YAML helper by its top-level key, and a storage-backed helper (created "
-            "in the Home Assistant UI) by its entity_id, its collection id, or `<domain>.<collection id>`. "
+            "Resolves both sources by every form either prints (D-14): a YAML helper by its key, "
+            "`<domain>.<key>`, or the entity_id the entity registry holds for it (a renamed one), and a "
+            "storage-backed helper (created in the Home Assistant UI) by its entity_id, its collection id, "
+            "or `<domain>.<collection id>`. "
             "`input_button` is readable here although it has no YAML form. 409 if a bare id is ambiguous "
             "across storage domains. The YAML search covers every wiring the listing covers, including a "
             "domain written out inline in `configuration.yaml` and one arriving through a package."
@@ -1953,20 +2018,34 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
         "response_schema": _RELOAD_RESULT_SCHEMA,
     },
     ("DELETE", "/v1/config/helper"): {
-        "summary": "Delete helper",
-        "description": (
-            "Edits the entry in place, wherever the read path found it. 409 if that file keeps the helper "
-            "under a key rather than at its root — a domain written out inline in `configuration.yaml`, or "
-            "one arriving through a package: the entry is real and readable, and splicing a single entry is "
-            "only safe at a document's root. The refusal names the file; `PUT /v1/config/file` writes it. "
-            "409 also for a storage-backed helper, which has no YAML definition to change."
-        ),
+        "summary": "Delete helper (dry-run or apply)",
+        "description": _HELPER_DELETE_DESC,
         "tags": ["helpers"],
         "parameters": [
-            {"name": "id", "in": "query", "required": True, "schema": {"type": "string"}},
+            {
+                "name": "id",
+                "in": "query",
+                "required": True,
+                "schema": {"type": "string"},
+                "description": (
+                    "The helper's key, `<domain>.<key>`, or the entity_id the entity registry holds for it."
+                ),
+            },
             {"name": "domain", "in": "query", "required": False, "schema": {"type": "string"}},
+            {
+                "name": "preview",
+                "in": "query",
+                "required": False,
+                "schema": {"type": "boolean", "default": False},
+                "description": (
+                    "true: every check the delete makes, nothing written; the answer names the file and, for "
+                    "a helper kept under a key, the lines. Not `dry_run`: this is an entry delete, which "
+                    "applies when asked (C-4), and a client older than the parameter sends a plain DELETE "
+                    "and means it. Only `true`/`1`/`yes`/`on` previews; any other value is a 400."
+                ),
+            },
         ],
-        "response_schema": _RELOAD_RESULT_SCHEMA,
+        "response_schema": _HELPER_DELETE_SCHEMA,
     },
     # Config layout probe
     ("GET", "/v1/config/wiring"): {

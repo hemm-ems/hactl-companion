@@ -13,7 +13,9 @@ reference instance uses two of them; its own rig fixture carries all four.
 The write half deliberately does NOT follow the read half everywhere: an inline
 domain and a package keep their helpers under a key, and `surgical` splices an
 entry into a document whose root IS the mapping. Widening the read without
-holding the write back would have pointed DELETE at configuration.yaml.
+holding the write back would have pointed DELETE at configuration.yaml. DELETE
+has since followed through the block removal (D-14, #230,
+tests/test_helper_nested_delete.py); PUT still stops here.
 """
 
 from __future__ import annotations
@@ -106,28 +108,26 @@ async def test_every_wiring_is_listed_and_readable(
 
 
 @pytest.mark.parametrize("layout", ["inline", "package"])
-async def test_a_write_to_a_nested_definition_is_refused_by_naming_the_file(
+async def test_an_update_to_a_nested_definition_is_refused_by_naming_the_file(
     client: TestClient, auth_headers: dict[str, str], config_dir: Path, layout: str
 ) -> None:
-    """The read reaches further than the write can follow, and says so.
+    """The read reaches further than the update can follow, and says so.
 
     409 rather than 404: the helper exists — the read half just returned it —
     and a bare "not found" from the write half of the same family is the
     read/write contradiction #104 was, the other way round. The message has to
-    name the file, because the caller's next move is to open it.
+    name the file, because the caller's next move is to open it. (DELETE
+    follows the read since D-14.)
     """
     _layout(config_dir, LAYOUTS[layout])
     body = "outdoor_temp:\n  name: Renamed\n  min: 0\n  max: 10\n"
 
-    for method, kwargs in (("put", {"data": body}), ("delete", {})):
-        resp = await getattr(client, method)(
-            "/v1/config/helper?id=outdoor_temp&domain=input_number", headers=auth_headers, **kwargs
-        )
-        assert resp.status == 409, f"{layout} {method}: {resp.status} {await resp.text()}"
-        text = await resp.text()
-        expected_file = "configuration.yaml" if layout == "inline" else "climate.yaml"
-        assert expected_file in text, f"{layout} {method}: refusal does not name {expected_file}: {text}"
-        assert "PUT /v1/config/file" in text, "the refusal has to name the route that CAN do it"
+    resp = await client.put("/v1/config/helper?id=outdoor_temp&domain=input_number", headers=auth_headers, data=body)
+    assert resp.status == 409, f"{layout}: {resp.status} {await resp.text()}"
+    text = await resp.text()
+    expected_file = "configuration.yaml" if layout == "inline" else "climate.yaml"
+    assert expected_file in text, f"{layout}: refusal does not name {expected_file}: {text}"
+    assert "PUT /v1/config/file" in text, "the refusal has to name the route that CAN do it"
 
 
 async def test_a_refused_write_changes_nothing_on_disk(
@@ -137,7 +137,8 @@ async def test_a_refused_write_changes_nothing_on_disk(
     _layout(config_dir, INLINE)
     before = (config_dir / "configuration.yaml").read_text(encoding="utf-8")
 
-    await client.delete("/v1/config/helper?id=outdoor_temp&domain=input_number", headers=auth_headers)
+    body = "outdoor_temp:\n  name: Renamed\n  min: 0\n  max: 10\n"
+    await client.put("/v1/config/helper?id=outdoor_temp&domain=input_number", headers=auth_headers, data=body)
 
     assert (config_dir / "configuration.yaml").read_text(encoding="utf-8") == before
 
