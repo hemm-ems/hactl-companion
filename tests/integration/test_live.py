@@ -1918,6 +1918,84 @@ class TestConfigRm:
         finally:
             _drop("hactl_rm_orphan")
 
+    def test_config_rm_lists_every_path_and_summarizes_each_subfolder(
+        self, companion_url: str, auth_headers: dict[str, str], _ha_ready: None
+    ) -> None:
+        """hactl #246, D-15: past 20 entries the dry run still names every one, with one row per subfolder.
+
+        30 files in nested subfolders with fixed mtimes; the expected listing,
+        counts, bytes and newest times are computed from the seed and read back
+        out of the container's own filesystem, never from the route. The apply
+        must move exactly the dry run's list, and the manifest must name it.
+        """
+        files = {f"hactl_rm246/example/pkg/m{n:02}.py": "x" * (n + 1) for n in range(12)}
+        files |= {f"hactl_rm246/example/docs/d{n}.md": "doc" for n in range(8)}
+        files |= {f"hactl_rm246/mine/work{n}.ipynb": "{}" for n in range(6)}
+        files |= {"hactl_rm246/mine/deep/notes.txt": "notes!", "hactl_rm246/a.txt": "a", "hactl_rm246/.hidden": "hh"}
+        files |= {"hactl_rm246/b.txt": "bb"}
+        assert len(files) == 30
+        _seed_files(files)
+        old, new = 1709287200, 1795960925  # 2024-03-01T10:00:00Z, 2026-11-29T14:02:05Z
+        _in_companion(
+            "import os, json\n"
+            f"for p in {sorted(files)!r}: os.utime('/config/' + p, ({old}, {old}))\n"
+            "for p in ('hactl_rm246/mine/deep/notes.txt', 'hactl_rm246/b.txt'):\n"
+            f"    os.utime('/config/' + p, ({new}, {new}))\n"
+            "os.mkdir('/config/hactl_rm246/empty')\n"
+        )
+        try:
+            # The volume's own view: every file under the tree, as the container's walk sees it.
+            on_disk = json.loads(
+                _in_companion(
+                    "import os, json\nout = []\n"
+                    "for d, _, fs in os.walk('/config/hactl_rm246'):\n"
+                    "    out += [os.path.relpath(os.path.join(d, f), '/config') for f in fs]\n"
+                    "print(json.dumps(sorted(out)))\n"
+                )
+            )
+            assert on_disk == sorted(files)
+
+            dry = _rm(companion_url, auth_headers, "hactl_rm246", apply=False)
+            assert dry.status_code == 200, dry.text
+            plan = dry.json()
+            assert plan["status"] == "dry_run" and plan["files"] == 30
+            assert plan["moved"] == on_disk, "the dry run must name every path, never a sample"
+
+            def size(prefix: str) -> int:
+                return sum(len(body) for rel, body in files.items() if rel.startswith(prefix))
+
+            old_iso, new_iso = "2024-03-01T10:00:00+00:00", "2026-11-29T14:02:05+00:00"
+            assert plan["summary"] == {
+                "top_level": {"path": "hactl_rm246", "files": 3, "bytes": 5, "newest": new_iso},
+                "subdirs": [
+                    {"path": "hactl_rm246/empty", "files": 0, "bytes": 0, "newest": None},
+                    {
+                        "path": "hactl_rm246/example",
+                        "files": 20,
+                        "bytes": size("hactl_rm246/example/"),
+                        "newest": old_iso,
+                    },
+                    {"path": "hactl_rm246/mine", "files": 7, "bytes": size("hactl_rm246/mine/"), "newest": new_iso},
+                ],
+            }
+            assert plan["bytes"] == size("hactl_rm246/")
+
+            r = _rm(companion_url, auth_headers, "hactl_rm246", apply=True)
+            assert r.status_code == 200, r.text
+            body = r.json()
+            assert body["moved"] == plan["moved"] and body["summary"] == plan["summary"]
+            in_trash = json.loads(
+                _in_companion(
+                    "import json\n"
+                    f"m = json.load(open('/config/{body['trash']}.manifest.json'))\n"
+                    "print(json.dumps(sorted(e['path'] for e in m['entries'])))\n"
+                )
+            )
+            assert in_trash == plan["moved"], "the apply moved something other than what the dry run listed"
+            assert _read_config_file(companion_url, auth_headers, "hactl_rm246/a.txt") is None
+        finally:
+            _drop("hactl_rm246")
+
     def test_config_rm_a_missing_include_target_is_invalid_per_check_config(
         self, companion_url: str, auth_headers: dict[str, str], _ha_ready: None
     ) -> None:
