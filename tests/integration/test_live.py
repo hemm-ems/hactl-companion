@@ -2409,3 +2409,130 @@ class TestConfigWriteValidation:
 
         assert body["result"] == "invalid" and "hactl_v_absent.yaml" in (body["errors"] or ""), body
         assert not body.get("warnings"), f"HA now reports warnings behind a load failure: {body}"
+
+
+MERGE_DIR = "esphome/ref166"
+MERGE_SOURCE = "sensor.ref166_merge_source"
+MERGE_NODE = f"""\
+esphome:
+  name: ref166-node
+packages:
+  wifi: !include common/wifi.yaml
+  base: !include common/base.yaml
+sensor:
+  - <<: !include common_x.yaml
+    name: one
+  - <<: !include common_x.yaml
+    platform: homeassistant
+    entity_id: {MERGE_SOURCE}
+text_sensor:
+  - <<: !include common_z.yaml
+    name: three
+"""
+MERGE_FILES = {
+    f"{MERGE_DIR}/node.yaml": MERGE_NODE,
+    f"{MERGE_DIR}/common/wifi.yaml": "wifi:\n  ssid: home\n",
+    f"{MERGE_DIR}/common/base.yaml": "logger:\n  level: INFO\n",
+    f"{MERGE_DIR}/common_x.yaml": "platform: template\nupdate_interval: 60s\n",
+    f"{MERGE_DIR}/common_z.yaml": "platform: version\n",
+    f"{MERGE_DIR}/broken.yaml": "sensor:\n  - platform: template\n    name: [unclosed\n",
+}
+
+
+class TestMergeKeyWithATag:
+    """`- <<: !include x.yaml` in an ESPHome node, through the deployed stack (hactl-companion #166, D-13).
+
+    Before the fix `GET /v1/config/file` answered a bare 500 for such a node and
+    the only log line was aiohttp's `Error handling request`.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _seeded(self, _ha_ready: None) -> Iterator[None]:
+        _seed_files(MERGE_FILES)
+        yield
+        _drop(MERGE_DIR, "hactl_merge_probe_inc.yaml")
+
+    def test_config_file_resolves_the_node(self, companion_url: str, auth_headers: dict[str, str]) -> None:
+        import yaml as pyyaml
+
+        r = requests.get(
+            f"{companion_url}/v1/config/file",
+            params={"path": f"{MERGE_DIR}/node.yaml"},
+            headers=auth_headers,
+            timeout=15,
+        )
+
+        assert r.status_code == 200, r.text
+        content = r.json()["content"]
+        assert "'<<'" not in content
+        merged = pyyaml.safe_load(content)
+        assert merged["sensor"][0] == {"platform": "template", "update_interval": "60s", "name": "one"}
+        assert merged["sensor"][1] == {
+            "platform": "homeassistant",
+            "update_interval": "60s",
+            "entity_id": MERGE_SOURCE,
+        }
+        assert merged["text_sensor"][0] == {"platform": "version", "name": "three"}
+        assert merged["packages"] == {"wifi": {"wifi": {"ssid": "home"}}, "base": {"logger": {"level": "INFO"}}}
+
+    def test_ref_grep_searches_the_node(self, companion_url: str, auth_headers: dict[str, str]) -> None:
+        r = requests.get(
+            f"{companion_url}/v1/ref/grep",
+            params={"term": MERGE_SOURCE, "sources": "esphome"},
+            headers=auth_headers,
+            timeout=60,
+        )
+
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert [(h["location"], h["path"]) for h in body["hits"]] == [(f"{MERGE_DIR}/node.yaml", "sensor[1].entity_id")]
+        assert all(s["location"] != f"{MERGE_DIR}/node.yaml" for s in body.get("skipped", [])), body["skipped"]
+
+    def test_a_yaml_error_is_a_typed_422_with_its_traceback_logged(
+        self, companion_url: str, auth_headers: dict[str, str]
+    ) -> None:
+        path = f"{MERGE_DIR}/broken.yaml"
+
+        r = requests.get(f"{companion_url}/v1/config/file", params={"path": path}, headers=auth_headers, timeout=15)
+
+        assert r.status_code == 422, r.text
+        error = r.json()["error"]
+        assert error["code"] == 422
+        assert error["message"].startswith(f"{path}: ")
+        assert re.search(r"line \d+, column \d+", error["message"]), error["message"]
+        assert "Traceback" not in error["message"] and "unclosed" not in error["message"]
+
+        logs = _container_logs("companion-integration")
+        line = logs.rfind(f"GET /v1/config/file {path}: ")
+        assert line != -1, logs[-2000:]
+        assert "Traceback (most recent call last)" in logs[line:], logs[line:][:2000]
+
+        raw = requests.get(
+            f"{companion_url}/v1/config/file",
+            params={"path": path, "resolve": "false"},
+            headers=auth_headers,
+            timeout=15,
+        )
+        assert raw.status_code == 200, raw.text
+
+    def test_home_assistant_refuses_a_tagged_merge_key(self, companion_url: str, auth_headers: dict[str, str]) -> None:
+        """The premise for D-13 (2): HA does not read this shape, so loaders modelling HA keep refusing it.
+
+        The companion's own pre-check now accepts the text, so the refusal that
+        comes back is HA's check_config verdict, and C-6 rolls the file back.
+        """
+        _seed_files({"hactl_merge_probe_inc.yaml": "name: probe\n"})
+        original = _read_config_file(companion_url, auth_headers, "configuration.yaml")
+        assert original is not None
+
+        r = _write_config_file(
+            companion_url,
+            auth_headers,
+            "configuration.yaml",
+            original.rstrip("\n") + "\nhactl_merge_probe:\n  <<: !include hactl_merge_probe_inc.yaml\n",
+        )
+
+        assert r.status_code == 400, f"HA accepted a tagged merge key: {r.status_code} {r.text}"
+        assert "for merging" in r.text, r.text
+        assert "Invalid YAML" not in r.text, f"the companion refused it before HA was asked: {r.text}"
+        assert _read_config_file(companion_url, auth_headers, "configuration.yaml") == original

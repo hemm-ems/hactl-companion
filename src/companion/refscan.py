@@ -35,7 +35,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from ruamel.yaml import YAML
 from ruamel.yaml.scalarstring import ScalarString
 
 from companion.backups import make_backup
@@ -47,6 +46,7 @@ from companion.yaml_resolver import (
     YamlResolver,
     claims_to_include,
     include_dir_files,
+    round_trip_yaml,
 )
 
 # An entity_id is domain.object_id: a lowercase/underscore domain, a dot, then a
@@ -544,7 +544,7 @@ def replace_yaml_literal(
     base_path = Path(base).resolve()
     resolver = YamlResolver(base_path)
     pattern = _target_pattern(target)
-    splice_yaml = YAML()
+    splice_yaml = round_trip_yaml()
     splice_yaml.preserve_quotes = True
     changes: list[dict[str, Any]] = []
     writes: list[tuple[str, Path, Any, str | None]] = []

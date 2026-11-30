@@ -8,13 +8,161 @@ from pathlib import Path
 from typing import Any
 
 from ruamel.yaml import YAML
+from ruamel.yaml.constructor import RoundTripConstructor
+from ruamel.yaml.error import MarkedYAMLError, YAMLError
+from ruamel.yaml.nodes import MappingNode, Node
 from ruamel.yaml.representer import RoundTripRepresenter
 
 from companion.pathguard import confine, is_denied, is_denied_path
 
 
 class CircularIncludeError(Exception):
-    """Raised when a circular !include is detected."""
+    """Raised when a circular !include is detected.
+
+    Carries the config-relative ``location`` of the file included again, so a
+    route can answer from that field rather than from ``str()`` of the
+    exception (CodeQL py/stack-trace-exposure).
+    """
+
+    def __init__(self, location: str) -> None:
+        self.location = location
+        super().__init__(self.describe())
+
+    def describe(self) -> str:
+        return f"Circular include detected: {self.location} is included again through its own includes"
+
+
+class ConfigYamlError(YAMLError):
+    """A file this resolver read is not YAML it can construct (D-13).
+
+    Raised in place of ruamel's own error, which it carries as ``__cause__``,
+    because ruamel's error does not know which file it is about: every file is
+    parsed from its text, so its mark names ``<unicode string>``, and through an
+    ``!include`` the file at fault is not the one the caller asked for.
+
+    The text is built from ruamel's ``problem`` and the line and column of its
+    mark, never from ``str()`` of ruamel's error, which prints the offending
+    source line (a password written inline is one such line). Still a
+    :class:`YAMLError`, so a caller that catches those keeps catching this.
+    """
+
+    def __init__(self, location: str, problem: str, line: int | None, column: int | None) -> None:
+        self.location = location
+        self.problem = problem
+        self.line = line
+        self.column = column
+        super().__init__(self.describe())
+
+    @classmethod
+    def from_error(cls, location: str, exc: YAMLError) -> ConfigYamlError:
+        problem, mark = "", None
+        if isinstance(exc, MarkedYAMLError):
+            problem = exc.problem or exc.context or ""
+            mark = exc.problem_mark or exc.context_mark
+        if not problem:
+            problem = f"not valid YAML ({exc.__class__.__name__})"
+        line = getattr(mark, "line", None)
+        column = getattr(mark, "column", None)
+        return cls(
+            location,
+            problem,
+            line + 1 if isinstance(line, int) else None,
+            column + 1 if isinstance(column, int) else None,
+        )
+
+    def describe(self) -> str:
+        where = f" (line {self.line}, column {self.column})" if self.line is not None else ""
+        return f"{self.location}: {self.problem}{where}"
+
+    def __str__(self) -> str:
+        return self.describe()
+
+
+# ---------------------------------------------------------------------------
+# A merge key whose value is a tag (D-13, hactl-companion #166)
+# ---------------------------------------------------------------------------
+
+MERGE_TAG = "tag:yaml.org,2002:merge"
+
+# The tag a `<<` key is given when it is read as an ordinary key. Private to
+# this module: no document can carry it, because it is assigned after parsing.
+_MERGE_KEY_AS_KEY_TAG = "tag:hactl-companion,2026:merge-key-as-key"
+
+
+def _node_tag(node: Node) -> str:
+    tag = node.tag
+    return str(getattr(tag, "value", tag))
+
+
+class MergeKey(str):
+    """The key ``<<`` read as an ordinary key, because its value is a tag.
+
+    ``<<: !include common.yaml`` is how ESPHome merges a file into a list item.
+    To YAML it is a merge key whose value is a tagged scalar, which no YAML
+    loader can merge, so ruamel refused the whole file (``expected a mapping or
+    list of mappings for merging, but found scalar``) and every route reading
+    it answered 500. Read as a key, its value is the ``!include`` it is, and
+    the resolver inlines it like any other.
+
+    A ``str`` subclass so it is ``"<<"`` to every caller. It exists for the
+    dump: a plain string ``"<<"`` would be quoted (``'<<':``) because ``<<``
+    unquoted means "merge", and the quoted key reads back as a literal key
+    named ``<<``. Dumped through the representer below it comes out as ``<<``,
+    so a round-trip write keeps ``<<: !include common.yaml`` and the resolved
+    text, the included mapping under ``<<:``, reads back as exactly the merge
+    ESPHome makes.
+    """
+
+    def __new__(cls) -> MergeKey:
+        return super().__new__(cls, "<<")
+
+
+def _represent_merge_key(representer: RoundTripRepresenter, data: MergeKey) -> Any:
+    return representer.represent_scalar(MERGE_TAG, "<<")
+
+
+RoundTripRepresenter.add_representer(MergeKey, _represent_merge_key)
+
+
+class TaggedMergeTolerantConstructor(RoundTripConstructor):
+    """ruamel's round-trip constructor, except that ``<<`` with a tagged value is a key.
+
+    The test is the value's tag: a local tag (``!include``, ``!secret``, any
+    ``!…``), on a scalar, a mapping or a sequence, makes ``<<`` an ordinary key.
+    A tagged mapping is included on purpose: ESPHome's
+    ``<<: !include {file: x.yaml, vars: {...}}`` names the include's arguments,
+    and merging ``file`` and ``vars`` into the item as its own keys would be a
+    false reading too. Everything else is untouched: an untagged mapping, an
+    alias, or a list of them is a YAML merge exactly as before (Home Assistant
+    supports those), and an untagged scalar is still an error.
+    """
+
+    def flatten_mapping(self, node: MappingNode) -> Any:
+        for key_node, value_node in node.value:
+            if _node_tag(key_node) == MERGE_TAG and _node_tag(value_node).startswith("!"):
+                key_node.tag = _MERGE_KEY_AS_KEY_TAG
+        return super().flatten_mapping(node)
+
+
+def _construct_merge_key(constructor: RoundTripConstructor, node: Node) -> MergeKey:
+    return MergeKey()
+
+
+TaggedMergeTolerantConstructor.add_constructor(_MERGE_KEY_AS_KEY_TAG, _construct_merge_key)
+
+
+def round_trip_yaml() -> YAML:
+    """A fresh round-trip ``YAML()`` that reads ``<<: !include x`` as a key (D-13).
+
+    Every loader here that reads a file by a caller's path, or walks the config
+    graph for the ``ref`` routes, is built with this, so the read and the write
+    of one file agree. Loaders that model what Home Assistant itself loads keep
+    a plain ``YAML()``: Home Assistant refuses the shape. The split is listed in
+    ``tests/test_merge_key.py::RAW_YAML_ALLOWED``.
+    """
+    yaml = YAML()
+    yaml.Constructor = TaggedMergeTolerantConstructor
+    return yaml
 
 
 class UnknownIncludeTagError(Exception):
@@ -203,7 +351,7 @@ class YamlResolver:
 
     def __init__(self, base_path: str | Path) -> None:
         self._base = Path(base_path).resolve()
-        self._yaml = YAML()
+        self._yaml = round_trip_yaml()
         self._yaml.preserve_quotes = True
 
     def _check_path(self, path: Path) -> Path:
@@ -230,31 +378,40 @@ class YamlResolver:
             raise FileNotFoundError(msg)
 
         if not resolve:
-            return self._yaml.load(target)
+            return self._parse(target, target)
 
         visited: set[str] = set()
         return self._resolve_file(target, visited)
+
+    def _location(self, path: Path) -> str:
+        """``path`` as the config-relative location an error names."""
+        try:
+            return path.relative_to(self._base).as_posix()
+        except ValueError:
+            return path.name
+
+    def _parse(self, source: str | Path, path: Path) -> Any:
+        """Parse one file (its text, or the file itself); a YAML error becomes a :class:`ConfigYamlError`."""
+        if isinstance(source, str) and not source.strip():
+            return None
+        try:
+            return self._yaml.load(source)
+        except YAMLError as exc:
+            raise ConfigYamlError.from_error(self._location(path), exc) from exc
 
     def _resolve_file(self, path: Path, visited: set[str]) -> Any:
         """Load and recursively resolve a single YAML file."""
         path = self._check_path(path)
         key = str(path)
         if key in visited:
-            msg = f"Circular include detected: {path}"
-            raise CircularIncludeError(msg)
+            raise CircularIncludeError(self._location(path))
         visited.add(key)
 
-        content = path.read_text(encoding="utf-8")
-        data = self._resolve_includes(content, path.parent, visited)
+        data = self._parse(path.read_text(encoding="utf-8"), path)
+        if data is not None:
+            data = self._walk_and_resolve(data, path.parent, visited)
         visited.discard(key)
         return data
-
-    def _resolve_includes(self, content: str, context_dir: Path, visited: set[str]) -> Any:
-        """Parse YAML content and resolve any !include-family tags within it."""
-        data = self._yaml.load(content) if content.strip() else None
-        if data is None:
-            return data
-        return self._walk_and_resolve(data, context_dir, visited)
 
     def _walk_and_resolve(self, node: Any, context_dir: Path, visited: set[str]) -> Any:
         """Walk a parsed YAML tree and resolve any tagged include values."""

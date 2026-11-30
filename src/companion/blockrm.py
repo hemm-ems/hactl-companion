@@ -40,6 +40,7 @@ from companion.loadgraph import Mount, load_mounts
 from companion.paths import hactl_dir
 from companion.refscan import include_tag, render_path
 from companion.routes.helpers import ALLOWED_DOMAINS as HELPER_DOMAINS
+from companion.yaml_resolver import round_trip_yaml
 
 #: The config files this route edits. Anything else is not YAML Home Assistant could load.
 YAML_SUFFIXES = (".yaml", ".yml")
@@ -239,7 +240,7 @@ def refusal_reason(rel: str) -> str | None:
 
 
 def _yaml() -> YAML:
-    yaml = YAML()
+    yaml = round_trip_yaml()
     yaml.preserve_quotes = True
     return yaml
 

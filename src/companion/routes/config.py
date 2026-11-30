@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import difflib
 import errno
+import logging
 import os
 import re
 import shutil
@@ -13,16 +14,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from aiohttp import web
-from ruamel.yaml import YAML
 
 from companion import blockrm, core_api, trash
 from companion.backups import backup_dir, make_backup
 from companion.loadgraph import GraphUnreadableError, load_graph
 from companion.params import parse_bool_param
 from companion.pathguard import confine, confine_leaf, is_denied, is_denied_path
-from companion.yaml_resolver import YamlResolver
+from companion.yaml_resolver import CircularIncludeError, ConfigYamlError, YamlResolver, round_trip_yaml
 
-yaml = YAML()
+logger = logging.getLogger(__name__)
+
+yaml = round_trip_yaml()
 yaml.preserve_quotes = True
 
 
@@ -93,6 +95,19 @@ async def get_config_file(request: web.Request) -> web.Response:
             raise web.HTTPForbidden(text=str(exc)) from exc
         except FileNotFoundError as exc:
             raise web.HTTPNotFound(text=str(exc)) from exc
+        except ConfigYamlError as exc:
+            # 422, not a bare 500 (hactl-companion #166, D-13): the request is fine, the file cannot be
+            # rendered resolved. The answer is composed here from the error's fields (file, ruamel's
+            # problem, line and column), never from str() of an exception, which CodeQL treats as
+            # stack-trace exposure and which, for ruamel's own error, quotes the source line.
+            logger.warning("GET /v1/config/file %s: YAML error", rel_path, exc_info=exc)
+            where = f" (line {exc.line}, column {exc.column})" if exc.line is not None else ""
+            raise web.HTTPUnprocessableEntity(text=f"{exc.location}: {exc.problem}{where}") from exc
+        except CircularIncludeError as exc:
+            logger.warning("GET /v1/config/file %s: circular include", rel_path, exc_info=exc)
+            raise web.HTTPUnprocessableEntity(
+                text=f"Circular include detected: {exc.location} is included again through its own includes"
+            ) from exc
     else:
         content = target.read_text(encoding="utf-8")
 
