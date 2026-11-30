@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import difflib
 import errno
+import logging
 import os
 import re
 import shutil
@@ -13,16 +14,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from aiohttp import web
-from ruamel.yaml import YAML
 
 from companion import blockrm, core_api, trash
 from companion.backups import backup_dir, make_backup
 from companion.loadgraph import GraphUnreadableError, load_graph
 from companion.params import parse_bool_param
 from companion.pathguard import confine, confine_leaf, is_denied, is_denied_path
-from companion.yaml_resolver import YamlResolver
+from companion.yaml_resolver import CircularIncludeError, ConfigYamlError, YamlResolver, round_trip_yaml
 
-yaml = YAML()
+logger = logging.getLogger(__name__)
+
+yaml = round_trip_yaml()
 yaml.preserve_quotes = True
 
 
@@ -93,6 +95,12 @@ async def get_config_file(request: web.Request) -> web.Response:
             raise web.HTTPForbidden(text=str(exc)) from exc
         except FileNotFoundError as exc:
             raise web.HTTPNotFound(text=str(exc)) from exc
+        except (ConfigYamlError, CircularIncludeError) as exc:
+            # 422, not a bare 500 (hactl-companion #166, D-13): the request is fine, the file cannot be
+            # rendered resolved. Both messages are this service's own text: ConfigYamlError is built from
+            # ruamel's problem and mark, never from ruamel's str(), which quotes the source line.
+            logger.warning("GET /v1/config/file %s: %s", rel_path, exc, exc_info=exc)
+            raise web.HTTPUnprocessableEntity(text=str(exc)) from exc
     else:
         content = target.read_text(encoding="utf-8")
 

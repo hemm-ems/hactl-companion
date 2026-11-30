@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import os
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -70,7 +71,9 @@ from companion.refscan import (
     entity_refs,
     render_path,
 )
-from companion.yaml_resolver import include_dir_files
+from companion.yaml_resolver import ConfigYamlError, include_dir_files
+
+logger = logging.getLogger(__name__)
 
 SOURCE_CONFIG = "config"
 SOURCE_ESPHOME = "esphome"
@@ -344,7 +347,15 @@ def iter_esphome_trees(
             continue
         try:
             tree = load_esphome_tree(text)
-        except (YAMLError, RecursionError):
+        except YAMLError as exc:
+            # The skip says only `unparseable`; the log says why and where, so the next one is not a
+            # mystery (hactl-companion #166). Built from ruamel's problem and mark, never its str(),
+            # which quotes the source line.
+            logger.warning("esphome source skipped: %s", ConfigYamlError.from_error(location, exc))
+            _record_skip(skipped, location, SKIP_UNPARSEABLE)
+            continue
+        except RecursionError:
+            logger.warning("esphome source skipped: %s: nested too deeply to read", location)
             _record_skip(skipped, location, SKIP_UNPARSEABLE)
             continue
         if row is not None:

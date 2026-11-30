@@ -104,7 +104,7 @@ async def test_resolve_empty_file_falls_back(
 async def test_circular_include_detected(client: TestClient, auth_headers: dict[str, str], config_dir: Path) -> None:
     """Circular !include (a → b → a) must not cause an infinite loop or a 200 response.
 
-    The server must detect the cycle and return a 4xx or 5xx error promptly.
+    The server must detect the cycle and answer a typed 422 promptly (D-13).
     """
     import asyncio
 
@@ -122,16 +122,12 @@ async def test_circular_include_detected(client: TestClient, auth_headers: dict[
             "Server did not respond within 5 s — possible infinite loop in !include resolver"
         ) from None
 
-    # 400 (bad request / cycle detected) or 500 (internal error) are both acceptable;
-    # 200 with raw content is acceptable too if the resolver bails out early.
-    # What is NOT acceptable: hanging indefinitely (caught above).
-    assert resp.status in (200, 400, 500), f"unexpected status {resp.status}"
-    if resp.status == 200:
-        # If the server chose to return 200, the content must not be empty or recursive garbage
-        data = await resp.json()
-        content: str = data.get("content", "")
-        # A sane fallback is returning the raw unparsed YAML
-        assert "!include" in content or len(content) > 0, "200 response with empty content for circular include"
+    # The cycle is the file's problem, not the request's, and not the server's: a typed 422 naming the
+    # file (D-13). It used to be a bare 500, which hactl retried three times.
+    assert resp.status == 422, f"unexpected status {resp.status}"
+    error = (await resp.json())["error"]
+    assert error["code"] == 422
+    assert error["message"].startswith("Circular include detected: circular_a.yaml ")
 
 
 async def test_include_dir_merge_list(client: TestClient, auth_headers: dict[str, str], config_dir: Path) -> None:
