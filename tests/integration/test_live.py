@@ -1781,18 +1781,20 @@ class TestInlineDomainIsReadable:
             assert shown.status_code == 200, shown.text
             assert "Inline Read Probe" in shown.json()["content"]
 
-            # And the write half refuses rather than splicing configuration.yaml,
-            # with the file named. C-15's other direction, against real HA.
-            refused = requests.delete(
+            # And the update half refuses rather than splicing configuration.yaml,
+            # with the file named. C-15's other direction, against real HA. (A
+            # delete follows the read since D-14: test_helper_inline_delete.py.)
+            refused = requests.put(
                 f"{companion_url}/v1/config/helper",
                 params={"id": "inline_read_probe", "domain": "input_boolean"},
+                data="name: Renamed\n",
                 headers=auth_headers,
                 timeout=30,
             )
             assert refused.status_code == 409, f"{refused.status_code}: {refused.text}"
             assert "configuration.yaml" in refused.text
             assert _entity_is_live(ha_url, ha_token, "input_boolean.inline_read_probe"), (
-                "the refused delete removed the helper anyway"
+                "the refused update removed the helper"
             )
         finally:
             # Restored WITHOUT a restart: the next test's `_ha_ready` does not

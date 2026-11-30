@@ -119,7 +119,11 @@ endpoints (`PUT` on file/template/script/automation), `POST /v1/ref/replace`
 `POST /v1/config/trash/empty` (the one delete, C-18; in the body, and only an
 explicit JSON `false` applies) and `DELETE /v1/config/block` (one node out of a
 file, C-14) offer dry-run; creates and entry deletes apply immediately and are
-covered by C-5.
+covered by C-5. An entry delete may offer an opt-in preview under another
+name: `DELETE /v1/config/helper?preview=true` (D-14) makes every check its
+delete makes and writes nothing, and its absence deletes, because a client
+older than the parameter sends a plain DELETE and means it. `dry_run` keeps
+one meaning across the API: where it is offered, omitting it writes nothing.
 
 - Enforced by: `tests/test_invariants.py::test_every_declared_dry_run_defaults_true`
   (spec), `::test_omitted_dry_run_never_touches_disk` (behavior),
@@ -582,7 +586,11 @@ The line between them is the SHAPE of the file, not the wiring that reached it:
 C-14 splices an entry into a document whose root IS the domain's mapping, so a
 member of `!include_dir_merge_named` is as writable as an `!include` target,
 while `configuration.yaml` and a package file — which keep the mapping under a
-key — are readable and not writable. Two wirings are deliberately left
+key — are readable and not writable by the entry splice. A delete follows the
+read anyway (D-14): `DELETE /v1/config/helper` removes an entry kept under a
+key through `DELETE /v1/config/block`'s cut (C-14's proof, no fallback,
+`check_config` before and after), not through the splice; an update or a
+create into such a file is still refused. Two wirings are deliberately left
 unresolved (`!include_dir_named`, `!include_dir_list`): there an entry's
 identity comes from the file's name or position rather than from anything in
 the document, and inventing an id from a filename is what H-28 exists to stop.
@@ -590,11 +598,14 @@ They are recorded in `wiring.UNRESOLVED_DIR_TAGS` with the reason, and the
 domain reads as unwired rather than as wrong.
 
 - Enforced by: `tests/test_helpers_wiring.py` (all four wirings listed and
-  readable, once per wiring; the write refused and naming the file for the two
-  that keep entries under a key; a merge-dir member still writable; the
+  readable, once per wiring; the update refused and naming the file for the
+  two that keep entries under a key; a merge-dir member still writable; the
   refusal leaving the file byte-identical; the unresolved tags carrying a
   stated reason; a domain wired twice not counted twice; and the recursive
-  directory walk with its dotfile and `secrets.yaml` exclusions)
+  directory walk with its dotfile and `secrets.yaml` exclusions),
+  `tests/test_helper_nested_delete.py` (the delete of an entry kept under a
+  key, inline and in a package, and its refusals), and
+  `tests/integration/test_helper_inline_delete.py` (the same against HA)
 
 ## C-16 — The tunnel carries HA, from the tunnel address, and nothing else
 

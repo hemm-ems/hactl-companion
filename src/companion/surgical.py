@@ -537,7 +537,9 @@ class Cut:
 Step = tuple[Any, int]
 
 
-def splice_out(source: str, chain: list[Step], data: Any, path: list[Any], yaml: YAML) -> Cut:
+def splice_out(
+    source: str, chain: list[Step], data: Any, path: list[Any], yaml: YAML, *, empty_parent: bool = False
+) -> Cut:
     """``source`` with the node at the end of ``chain`` cut out, verified; :class:`SpliceRefusedError` if never.
 
     ``chain`` walks the *composed* tree of ``source`` from its root to the node;
@@ -552,12 +554,17 @@ def splice_out(source: str, chain: list[Step], data: Any, path: list[Any], yaml:
     is the one :func:`_parses_back_to` gives every splice: the result must parse
     to ``data`` with exactly that node gone. Every byte outside the span is the
     old byte by construction, and the result is re-checked against that too.
+
+    The only entry under its parent is refused, because its parent would load
+    as null rather than as an empty collection. ``empty_parent`` is the caller
+    saying null is what it wants (D-14: a helper domain key Home Assistant reads
+    as "no helpers"); the proof is then the tree with the parent set to null.
     """
     parent, position = chain[-1]
     if getattr(parent, "flow_style", None):
         raise SpliceRefusedError(f"{REFORMAT_NEEDED}: its parent is written in flow style ({{...}} or [...])")
     siblings = _children(parent)
-    if len(siblings) == 1:
+    if len(siblings) == 1 and not (empty_parent and len(chain) > 1):
         if len(chain) == 1:
             raise SpliceRefusedError(
                 "it is the only entry in the file, which would be left empty; remove the file instead "
@@ -591,7 +598,7 @@ def splice_out(source: str, chain: list[Step], data: Any, path: list[Any], yaml:
     if result[:start] != source[:start] or result[start:] != source[end:]:
         raise SpliceRefusedError(f"{REFORMAT_NEEDED}: the cut would change bytes outside the node")
 
-    expected = _without(_plain(data), path)
+    expected = _nulled(_plain(data), path[:-1]) if len(siblings) == 1 else _without(_plain(data), path)
     if expected is None or not _parses_back_to_plain(result, expected, yaml):
         own = parent.value[position]  # a mapping's (key, value) pair, or the item
         anchors = sorted({a for part in (own if isinstance(own, tuple) else (own,)) for a in _anchors_in(part)})
@@ -725,6 +732,20 @@ def _without(tree: Any, path: list[Any]) -> Any:
             return tree[:head] + tree[head + 1 :]
         child = _without(tree[head], rest)
         return None if child is None else [child if i == head else v for i, v in enumerate(tree)]
+    return None
+
+
+def _nulled(tree: Any, path: list[Any]) -> Any:
+    """A copy of the plain ``tree`` with the node at ``path`` set to None, or None when ``path`` is not in it."""
+    if not path:
+        return None
+    head, rest = path[0], path[1:]
+    if isinstance(tree, dict) and head in tree:
+        child = None if not rest else _nulled(tree[head], rest)
+        return None if rest and child is None else {k: (child if k == head else v) for k, v in tree.items()}
+    if isinstance(tree, list) and isinstance(head, int) and 0 <= head < len(tree):
+        child = None if not rest else _nulled(tree[head], rest)
+        return None if rest and child is None else [child if i == head else v for i, v in enumerate(tree)]
     return None
 
 

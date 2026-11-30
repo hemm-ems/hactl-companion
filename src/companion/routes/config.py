@@ -4,23 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import difflib
-import errno
 import logging
 import os
 import re
-import shutil
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from aiohttp import web
 
-from companion import blockrm, core_api, trash
+from companion import blockrm, guarded, trash
 from companion.backups import backup_dir, make_backup
 from companion.loadgraph import GraphUnreadableError, load_graph
 from companion.params import parse_bool_param
 from companion.pathguard import confine, confine_leaf, is_denied, is_denied_path
 from companion.yaml_resolver import CircularIncludeError, ConfigYamlError, YamlResolver, round_trip_yaml
+
+# The C-6 guard lives in companion.guarded since DELETE /v1/config/helper shares it (D-14); these names stay.
+_config_report = guarded.config_report
+_report_before = guarded.report_before
+_validate_change = guarded.validate_change
+_rollback = guarded.rollback
+_os_reason = guarded.os_reason
 
 logger = logging.getLogger(__name__)
 
@@ -248,14 +252,6 @@ async def put_config_file(request: web.Request) -> web.Response:
     return web.json_response(response)
 
 
-def _rollback(target: Path, backup_path: Path | None, existed: bool) -> None:
-    """Undo a just-written file: restore the backup, or remove a brand-new file."""
-    if existed and backup_path is not None and backup_path.is_file():
-        shutil.copy2(backup_path, target)
-    elif not existed:
-        target.unlink(missing_ok=True)
-
-
 def _rollback_note(existed: bool) -> str:
     return "Backup restored." if existed else "New file removed."
 
@@ -397,62 +393,6 @@ async def delete_config_file(request: web.Request) -> web.Response:
             "trash": os.path.relpath(batch.directory, root),
         }
     )
-
-
-async def _config_report() -> core_api.ConfigReport | str | bool:
-    """``check_config`` with its warnings: the report, False when no validator exists, or why it could not run.
-
-    False is a deployment without a validator (SUPERVISOR_TOKEN unset, a dev
-    stack), where a change is kept unvalidated; a string is a validator that
-    should exist and could not answer, which never un-gates a change.
-    """
-    if not os.environ.get("SUPERVISOR_TOKEN"):
-        return False
-    try:
-        return await core_api.check_config_report()
-    except core_api.CoreAPIUnavailableError as exc:
-        return exc.reason
-
-
-async def _report_before(nothing_changed: str) -> core_api.ConfigReport | None:
-    """``check_config`` before a change: the report, None without a validator, 503 when it cannot run.
-
-    ``nothing_changed`` ends the 503's text ("Nothing was written.").
-    """
-    before = await _config_report()
-    if isinstance(before, str):
-        raise web.HTTPServiceUnavailable(text=f"Config validation could not run: {before}. {nothing_changed}")
-    return before if isinstance(before, core_api.ConfigReport) else None
-
-
-async def _validate_change(before: core_api.ConfigReport | None, *, change: str, undo: Callable[[], str]) -> bool:
-    """Every write C-6 validates, judged one way: ``check_config`` after the change, compared with ``before``.
-
-    The rule is D-7's, with D-9's comparison: an error or warning line the
-    change added (:meth:`core_api.ConfigReport.added_since`) undoes it (400,
-    naming the lines), and so does a check that cannot run now (503). A line
-    already there in ``before`` never blocks, so a change that repairs part of
-    a broken config is kept. ``undo`` reverts the change and returns the
-    sentence saying so. Returns ``validated``: False when ``before`` is None
-    (no validator, or a change that is not validated), True otherwise.
-    """
-    if before is None:
-        return False
-    after = await _config_report()
-    if not isinstance(after, core_api.ConfigReport):
-        note = undo()
-        raise web.HTTPServiceUnavailable(text=f"Config validation could not run: {after or 'no validator'}. {note}")
-    added = after.added_since(before)
-    if added:
-        note = undo()
-        raise web.HTTPBadRequest(text=f"Config validation failed: {change} adds: {'; '.join(added)}. {note}")
-    return True
-
-
-def _os_reason(exc: OSError) -> str:
-    """An OSError as ``ENOSPC: No space left on device``: its code and text, not its repr."""
-    name = errno.errorcode.get(exc.errno or 0, "OSError")
-    return f"{name}: {exc.strerror}" if exc.strerror else name
 
 
 def _move_back_note(batch: trash.Batch) -> str:
@@ -604,28 +544,7 @@ async def delete_config_block(request: web.Request) -> web.Response:
 
     # As on PUT (C-6, D-9): before and after, every error and warning line compared. A file Home Assistant
     # does not load is not validated: an already-broken config must not block unrelated cleanup.
-    before = await _report_before("Nothing was written.") if plan.loaded else None
-
-    # The plan was proven against the text it read; a file changed since is planned again by the caller.
-    if not await asyncio.to_thread(blockrm.unchanged, plan):
-        raise web.HTTPConflict(text=f"{plan.rel} changed since it was read; nothing was written. Ask again.")
-    backup_name = make_backup(target, base=base)
-    backup_path = backup_dir(target) / backup_name if backup_name is not None else None
-    if backup_path is None:
-        raise web.HTTPInternalServerError(text=f"{plan.rel} could not be backed up; nothing was written")
-    try:
-        await asyncio.to_thread(blockrm.write, plan)
-    except OSError as exc:
-        _rollback(target, backup_path, True)
-        raise web.HTTPInternalServerError(
-            text=f"{plan.rel} could not be written ({_os_reason(exc)}); the backup was restored"
-        ) from exc
-
-    def undo() -> str:
-        _rollback(target, backup_path, True)
-        return "Backup restored."
-
-    validated = await _validate_change(before, change=f"removing {plan.key} from {plan.rel}", undo=undo)
+    validated, backup_name = await guarded.apply_block(plan, base)
     return web.json_response({"status": "removed", **answer, "validated": validated, "backup": backup_name})
 
 

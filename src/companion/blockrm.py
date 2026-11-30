@@ -245,12 +245,8 @@ def _yaml() -> YAML:
     return yaml
 
 
-def plan(root: Path, target: Path, address: str) -> BlockPlan:
-    """Every check a removal makes, in the dry run and the apply alike; :class:`BlockRefusedError` if one fails.
-
-    ``target`` is the file as :func:`routes.config._resolve_config_path`
-    returned it (confined, the path guard applied).
-    """
+def _read(root: Path, target: Path) -> tuple[str, str, Any, Any, YAML]:
+    """``(rel, source, composed, loaded, yaml)`` for a file a removal may edit; :class:`BlockRefusedError` if none."""
     rel = os.path.relpath(target, root)
     if reason := refusal_reason(rel):
         raise BlockRefusedError(reason)
@@ -266,6 +262,16 @@ def plan(root: Path, target: Path, address: str) -> BlockPlan:
         data = yaml.load(StringIO(source))
     except YAMLError as exc:
         raise BlockRefusedError(f"{rel} does not parse as YAML ({exc.__class__.__name__}); nothing is removed") from exc
+    return rel, source, composed, data, yaml
+
+
+def plan(root: Path, target: Path, address: str) -> BlockPlan:
+    """Every check a removal makes, in the dry run and the apply alike; :class:`BlockRefusedError` if one fails.
+
+    ``target`` is the file as :func:`routes.config._resolve_config_path`
+    returned it (confined, the path guard applied).
+    """
+    rel, source, composed, data, yaml = _read(root, target)
 
     readings, include = resolve(composed, address)
     if not readings:
@@ -290,12 +296,72 @@ def plan(root: Path, target: Path, address: str) -> BlockPlan:
         hit = _typed_hit(mount.prefix, trees.get(mount.file))
         if hit is not None:
             raise BlockRefusedError(_typed_reason(address, rel, hit, through=os.path.relpath(mount.file, root)))
-    still = {m.file for m in mounts if m not in dropped}
-    orphaned = sorted({os.path.relpath(m.file, root) for m in dropped if m.file not in still})
 
     # The bytes last: a typed owner is refused naming its own delete, whatever its layout.
+    return _cut(root, target, rel, source, data, found, yaml, address, mounts, here, dropped)
+
+
+def plan_entry(root: Path, target: Path, path: list[str], *, empty_parent: bool = False) -> BlockPlan:
+    """The removal of one typed entry at exactly ``path`` in ``target``, for the delete that owns it (D-14).
+
+    :func:`plan` refuses typed config and names its own delete; this is how
+    that delete reaches the same cut when the entry sits under a key — a helper
+    written inline in ``configuration.yaml`` (``input_boolean: {<id>: ...}``) or
+    in a package. ``path`` is a list of literal keys, never parsed as an
+    address: the caller already knows which key holds the domain (a labelled
+    ``input_boolean extra:`` included). ``empty_parent`` lets the last entry
+    under its parent go, leaving the parent key empty (null), which Home
+    Assistant loads as a domain with no entries (D-14, verified live for a
+    top-level key and for a package). Every other check, the proof of the cut
+    included, is :func:`plan`'s.
+    """
+    rel, source, composed, data, yaml = _read(root, target)
+    found = _exact(composed, path)
+    address = render_path(list(path))
+    if found is None:
+        raise BlockRefusedError(f"{address} is not in {rel}", status=404)
+    mounts, _trees = load_mounts(root)
+    here = [mount for mount in mounts if mount.file == str(target)]
+    local = tuple(found.path)
+    dropped = [m for m in mounts if any(f == str(target) and p[: len(local)] == local for f, p in m.via)]
+    return _cut(root, target, rel, source, data, found, yaml, address, mounts, here, dropped, empty_parent)
+
+
+def _exact(root: Any, path: list[str]) -> Found | None:
+    """The node at the literal mapping keys ``path`` in the composed tree, or None."""
+    trail = Found()
+    node = root
+    for segment in path:
+        if node is None or node.id != "mapping":
+            return None
+        for position, (key, value) in enumerate(node.value):
+            if key.id == "scalar" and key.value == segment:
+                trail = _step(trail, node, position, _loaded_key(key))
+                node = value
+                break
+        else:
+            return None
+    return trail if trail.steps else None
+
+
+def _cut(
+    root: Path,
+    target: Path,
+    rel: str,
+    source: str,
+    data: Any,
+    found: Found,
+    yaml: YAML,
+    address: str,
+    mounts: list[Mount],
+    here: list[Mount],
+    dropped: list[Mount],
+    empty_parent: bool = False,
+) -> BlockPlan:
+    still = {m.file for m in mounts if m not in dropped}
+    orphaned = sorted({os.path.relpath(m.file, root) for m in dropped if m.file not in still})
     try:
-        cut = surgical.splice_out(source, found.steps, data, found.path, yaml)
+        cut = surgical.splice_out(source, found.steps, data, found.path, yaml, empty_parent=empty_parent)
     except surgical.SpliceRefusedError as exc:
         raise BlockRefusedError(f"{address} in {rel} cannot be removed: {exc.reason}") from exc
 
@@ -348,4 +414,4 @@ def write(plan_: BlockPlan) -> None:
         stream.write(plan_.cut.result)
 
 
-__all__ = ["TYPED", "BlockPlan", "BlockRefusedError", "Mount", "plan", "resolve", "unchanged", "write"]
+__all__ = ["TYPED", "BlockPlan", "BlockRefusedError", "Mount", "plan", "plan_entry", "resolve", "unchanged", "write"]

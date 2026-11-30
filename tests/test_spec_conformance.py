@@ -272,6 +272,16 @@ def _seed_block_target(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     (config_dir / "shell_extra.yaml").write_text("extra_one: echo one\n", encoding="utf-8")
 
 
+def _seed_inline_helper(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two helpers written inline under a domain key, as a UI-less instance configures them (D-14)."""
+    path = config_dir / "configuration.yaml"
+    text = path.read_text(encoding="utf-8").replace("input_boolean: !include input_boolean.yaml\n", "")
+    path.write_text(
+        text + "input_boolean:\n  probe_inline:\n    name: Inline\n  probe_kept:\n    name: Kept\n",
+        encoding="utf-8",
+    )
+
+
 def _seed_trash_restore(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A batch whose original's parents are gone too, so the restore reports ``recreated``."""
     (config_dir / "esphome" / "archive").mkdir(parents=True)
@@ -805,9 +815,24 @@ RESPONSE_PROBES: dict[tuple[str, str], tuple[Probe, ...]] = {
         _with_reload_failure((Probe("/v1/config/helper?id=guest_mode", data="name: Probe 2\n"),)),
         "input_boolean.yaml",
     ),
-    ("DELETE", "/v1/config/helper"): _with_whole_file_rewrite(
-        _with_reload_failure((Probe("/v1/config/helper?id=guest_mode"),)),
-        "input_boolean.yaml",
+    # D-14: a helper kept under a key (inline in configuration.yaml) goes through the block removal,
+    # whose fields (`lines`, `comments`, `validated`, `backup`) only that branch produces.
+    ("DELETE", "/v1/config/helper"): (
+        *_with_whole_file_rewrite(
+            _with_reload_failure((Probe("/v1/config/helper?id=guest_mode"),)),
+            "input_boolean.yaml",
+        ),
+        Probe(
+            "/v1/config/helper?id=input_boolean.probe_inline&preview=true",
+            label="inline-preview",
+            setup=_seed_inline_helper,
+            expect={"status": "preview", "id": "probe_inline", "path": "configuration.yaml", "comments": 0},
+        ),
+        Probe(
+            "/v1/config/helper?id=probe_inline&domain=input_boolean",
+            label="inline",
+            expect={"status": "deleted", "validated": True},
+        ),
     ),
     # `file` and `reason` are mutually exclusive branches: one probe alone would
     # leave the other documented and produced by nothing (the D45 shape).
