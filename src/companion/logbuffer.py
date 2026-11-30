@@ -45,6 +45,7 @@ class RingBufferHandler(logging.Handler):
     def __init__(self, capacity: int = _DEFAULT_CAPACITY) -> None:
         super().__init__()
         self._buf: deque[LogEntry] = deque(maxlen=capacity)
+        self._tb_formatter = logging.Formatter()
 
     def emit(self, record: logging.LogRecord) -> None:
         # Format eagerly: never retain the record's args (they may be mutated or
@@ -54,6 +55,10 @@ class RingBufferHandler(logging.Handler):
         except Exception:
             # A broken format string must never kill logging.
             message = record.msg if isinstance(record.msg, str) else repr(record.msg)
+        if record.exc_info and record.exc_info[0] is not None:
+            # The traceback is the half of an unhandled error that says where it came from: aiohttp
+            # logs `Error handling request` with exc_info and nothing else (hactl-companion #166).
+            message = f"{message}\n{self._tb_formatter.formatException(record.exc_info)}"
         self._buf.append(
             LogEntry(
                 ts=record.created,

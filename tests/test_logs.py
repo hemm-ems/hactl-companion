@@ -29,6 +29,31 @@ class TestRingBuffer:
         msgs = [e.message for e in h.snapshot()]
         assert msgs == ["msg 2", "msg 3", "msg 4"]
 
+    def test_exception_traceback_is_kept(self) -> None:
+        """hactl-companion #166: aiohttp's `Error handling request` reached /v1/logs with no traceback.
+
+        The record carried it (``exc_info``); the buffer kept only ``getMessage()``.
+        """
+        h = logbuffer.RingBufferHandler()
+        logger = logging.getLogger("aiohttp.server.test166")
+        logger.addHandler(h)
+        logger.propagate = False
+        try:
+            try:
+                raise ValueError("boom 166")
+            except ValueError as exc:
+                logger.error("Error handling request from %s", "172.30.32.2", exc_info=exc)
+        finally:
+            logger.removeHandler(h)
+        message = h.snapshot()[0].message
+        assert message.startswith("Error handling request from 172.30.32.2\nTraceback (most recent call last):")
+        assert message.rstrip().endswith("ValueError: boom 166")
+
+    def test_a_record_without_an_exception_is_unchanged(self) -> None:
+        h = logbuffer.RingBufferHandler()
+        self._emit(h, "companion.access", logging.INFO, "GET /v1/health status=200")
+        assert h.snapshot()[0].message == "GET /v1/health status=200"
+
     def test_message_is_formatted_eagerly(self) -> None:
         h = logbuffer.RingBufferHandler()
         record = logging.LogRecord("companion.wg", logging.WARNING, __file__, 0, "hello %s", ("world",), None)
