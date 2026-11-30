@@ -110,9 +110,42 @@ _CONFIG_TREE_SCHEMA = {
         },
     },
 }
+
+
+def _rm_summary_row(path_desc: str) -> dict[str, object]:
+    """One row of `DELETE /v1/config/file`'s `summary` (D-15); a fresh dict per use, so the spec has no anchors."""
+    return {
+        "type": "object",
+        "required": ["path", "files", "bytes", "newest"],
+        "properties": {
+            "path": {"type": "string", "description": path_desc},
+            "files": {"type": "integer", "description": "Regular files and symlinks counted in this row."},
+            "bytes": {"type": "integer", "description": "Their sizes summed (a symlink counts its own size)."},
+            "newest": {
+                "type": "string",
+                "nullable": True,
+                "description": (
+                    "The newest modification time of any entry counted in this row (its own `lstat`, so a "
+                    "symlink's own time), ISO 8601 in UTC to the second (`2026-11-29T14:02:05+00:00`). Directory "
+                    "times are not read: adding or removing an entry changes them, editing a file does not. Null "
+                    "when the row counts nothing (an empty subfolder)."
+                ),
+            },
+        },
+    }
+
+
+_CONFIG_RM_SUMMARY_DESC = (
+    "What the move takes, one level below the path (D-15), so a caller can tell an untouched sample (an old "
+    "`newest`) from work in progress without a dry run per subfolder. `top_level` counts the entries directly in "
+    "the path (for a file or symlink, the path itself); `subdirs` has one row per first-level subdirectory, sorted "
+    "by name, counting everything below it. A symlink to a directory is an entry of its parent, never a "
+    "subdirectory, because it moves as the link. The rows add up to `files` and `bytes`. The same in the dry run "
+    "as on apply."
+)
 _CONFIG_RM_SCHEMA = {
     "type": "object",
-    "required": ["status", "path", "kind", "files", "bytes", "moved", "loaded"],
+    "required": ["status", "path", "kind", "files", "bytes", "moved", "loaded", "summary"],
     "properties": {
         "status": {"type": "string", "enum": ["dry_run", "moved"]},
         "path": {"type": "string", "description": "The path, relative to the config directory."},
@@ -124,8 +157,23 @@ _CONFIG_RM_SCHEMA = {
             "items": {"type": "string"},
             "description": (
                 "Every entry that moves (dry run: would move), config-relative, sorted. The same list in the "
-                "dry run as on apply."
+                "dry run as on apply. Never a sample: the removal cap (5,000 files) bounds it."
             ),
+        },
+        "summary": {
+            "type": "object",
+            "required": ["top_level", "subdirs"],
+            "description": _CONFIG_RM_SUMMARY_DESC,
+            "properties": {
+                "top_level": _rm_summary_row(
+                    "The path itself: its own entries (a directory's files and symlinks directly in it)."
+                ),
+                "subdirs": {
+                    "type": "array",
+                    "items": _rm_summary_row("The subdirectory, config-relative (`<path>/<name>`)."),
+                    "description": "One row per first-level subdirectory, sorted by name; empty for a file.",
+                },
+            },
         },
         "loaded": {
             "type": "boolean",

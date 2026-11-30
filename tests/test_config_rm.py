@@ -110,6 +110,17 @@ async def test_dry_run_is_the_default_and_moves_nothing(
         "bytes": 3,
         "moved": ["notebooks/a.ipynb", "notebooks/sub/b.txt"],
         "loaded": False,
+        "summary": {
+            "top_level": {
+                "path": "notebooks",
+                "files": 1,
+                "bytes": 2,
+                "newest": body["summary"]["top_level"]["newest"],
+            },
+            "subdirs": [
+                {"path": "notebooks/sub", "files": 1, "bytes": 1, "newest": body["summary"]["subdirs"][0]["newest"]}
+            ],
+        },
     }
     assert _tree(config_dir) == before
 
@@ -169,6 +180,106 @@ async def test_the_dry_run_lists_exactly_what_the_apply_moves(
     assert dry["moved"] == applied["moved"] and len(dry["moved"]) == 25
     assert {k: v for k, v in dry.items() if k != "status"} == {
         k: v for k, v in applied.items() if k in dry and k != "status"
+    }
+
+
+# ---------------------------------------------------------------------------
+# The listing and the summary (hactl #246, D-15): every path, and one row per
+# first-level subfolder with its files, bytes and newest mtime
+# ---------------------------------------------------------------------------
+
+# 2024-03-01T10:00:00Z and 2026-11-29T14:02:05Z: an untouched sample and today's own work.
+OLD_MTIME = 1709287200
+NEW_MTIME = 1795960925
+
+
+def _nested_tree(root: Path) -> dict[str, str]:
+    """30 files over nested subfolders, an empty subfolder and a symlinked one, with fixed mtimes.
+
+    ``nb/example`` is a 20-file clone two levels deep, all old; ``nb/mine``
+    holds 7 files, one of them new; 3 files sit directly in ``nb``.
+    """
+    files = {f"nb/example/pkg/m{n:02}.py": "x" * (n + 1) for n in range(12)}
+    files |= {f"nb/example/docs/d{n}.md": "doc" for n in range(8)}
+    files |= {f"nb/mine/work{n}.ipynb": "{}" for n in range(6)}
+    files |= {"nb/mine/deep/er/notes.txt": "notes!", "nb/a.txt": "a", "nb/.hidden": "hh", "nb/b.txt": "bb"}
+    _seed(root, files)
+    (root / "nb/empty").mkdir()
+    (root / "nb/linked").symlink_to("example", target_is_directory=True)
+    for rel in files:
+        os.utime(root / rel, (OLD_MTIME, OLD_MTIME))
+    os.utime(root / "nb/mine/deep/er/notes.txt", (NEW_MTIME, NEW_MTIME))
+    os.utime(root / "nb/b.txt", (NEW_MTIME, NEW_MTIME))
+    os.utime(root / "nb/linked", (OLD_MTIME, OLD_MTIME), follow_symlinks=False)
+    return files
+
+
+OLD_ISO = "2024-03-01T10:00:00+00:00"
+NEW_ISO = "2026-11-29T14:02:05+00:00"
+
+
+def _nested_summary(files: dict[str, str]) -> dict[str, Any]:
+    def size(prefix: str) -> int:
+        return sum(len(body) for rel, body in files.items() if rel.startswith(prefix))
+
+    return {
+        "top_level": {"path": "nb", "files": 4, "bytes": 1 + 2 + 2 + len("example"), "newest": NEW_ISO},
+        "subdirs": [
+            {"path": "nb/empty", "files": 0, "bytes": 0, "newest": None},
+            {"path": "nb/example", "files": 20, "bytes": size("nb/example/"), "newest": OLD_ISO},
+            {"path": "nb/mine", "files": 7, "bytes": size("nb/mine/"), "newest": NEW_ISO},
+        ],
+    }
+
+
+async def test_the_dry_run_lists_every_path_of_a_nested_tree(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path
+) -> None:
+    """Never a sample: 31 entries (30 files and a symlink) come back, sorted (#246)."""
+    files = _nested_tree(config_dir)
+    body = await (await _rm(client, auth_headers, "nb")).json()
+    assert body["files"] == 31
+    assert body["moved"] == sorted([*files, "nb/linked"])
+
+
+async def test_the_summary_counts_each_first_level_subfolder(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path
+) -> None:
+    """One row per first-level subfolder, everything below it counted; the target's own entries apart (D-15).
+
+    A symlink to a directory is an entry of its parent, never a subfolder (it
+    is moved as the link); an empty subfolder is a row with nothing counted and
+    no newest mtime. The rows add up to the answer's totals.
+    """
+    files = _nested_tree(config_dir)
+    body = await (await _rm(client, auth_headers, "nb")).json()
+    summary = body["summary"]
+    assert summary == _nested_summary(files)
+    rows = [summary["top_level"], *summary["subdirs"]]
+    assert sum(row["files"] for row in rows) == body["files"]
+    assert sum(row["bytes"] for row in rows) == body["bytes"]
+
+
+async def test_the_summary_is_the_same_in_the_dry_run_and_the_apply(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path
+) -> None:
+    files = _nested_tree(config_dir)
+    dry = await (await _rm(client, auth_headers, "nb")).json()
+    applied = await (await _rm(client, auth_headers, "nb", apply=True)).json()
+    assert applied["status"] == "moved"
+    assert dry["summary"] == applied["summary"] == _nested_summary(files)
+    assert dry["moved"] == applied["moved"]
+
+
+async def test_the_summary_of_a_file_is_the_file_alone(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path
+) -> None:
+    _seed(config_dir, {"old.yaml": "a: 1\n"})
+    os.utime(config_dir / "old.yaml", (OLD_MTIME, OLD_MTIME))
+    body = await (await _rm(client, auth_headers, "old.yaml")).json()
+    assert body["summary"] == {
+        "top_level": {"path": "old.yaml", "files": 1, "bytes": 5, "newest": OLD_ISO},
+        "subdirs": [],
     }
 
 

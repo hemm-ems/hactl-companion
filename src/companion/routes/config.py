@@ -363,6 +363,8 @@ async def delete_config_file(request: web.Request) -> web.Response:
         "bytes": found.bytes,
         "moved": moved,
         "loaded": loaded,
+        # Taken before the move, so the apply answers the same rows the dry run showed (D-15).
+        "summary": trash.summarize(found),
     }
     if dry_run:
         return web.json_response({"status": "dry_run", **answer})

@@ -108,6 +108,7 @@ class Entry:
     rel: str
     kind: str  # "file" | "symlink"
     size: int
+    mtime: float  # its own lstat mtime (a symlink's, never its target's)
 
 
 @dataclass
@@ -120,6 +121,8 @@ class Survey:
     bytes: int = 0
     over_cap: bool = False
     refused: list[str] = field(default_factory=list)
+    # A directory's first-level subdirectories (names, walk order): the summary's rows, empty ones included.
+    subdirs: list[str] = field(default_factory=list)
 
     @property
     def files(self) -> int:
@@ -161,7 +164,7 @@ def survey(root: Path, leaf: Path) -> Survey:
     if reason := refusal_reason(rel):
         found.refused.append(reason)
     if kind != "dir":
-        found.entries.append(Entry(rel, kind, info.st_size))
+        found.entries.append(Entry(rel, kind, info.st_size, info.st_mtime))
         found.bytes = info.st_size
         return found
 
@@ -189,14 +192,57 @@ def survey(root: Path, leaf: Path) -> Survey:
             if child_kind == "dir":
                 if name.lower() not in DENIED_DIRS:
                     kept.append(name)
+                    if walk_root == str(leaf):
+                        found.subdirs.append(name)
                 continue
-            found.entries.append(Entry(child, child_kind, child_info.st_size))
+            found.entries.append(Entry(child, child_kind, child_info.st_size, child_info.st_mtime))
             found.bytes += child_info.st_size
             if found.files > MAX_FILES or found.bytes > MAX_BYTES:
                 found.over_cap = True
                 return found
         dirs[:] = kept
     return found
+
+
+@dataclass
+class _Tally:
+    """One summary row: what a part of the path holds, and its newest entry's mtime."""
+
+    path: str
+    files: int = 0
+    bytes: int = 0
+    newest: float | None = None
+
+    def add(self, entry: Entry) -> None:
+        self.files += 1
+        self.bytes += entry.size
+        if self.newest is None or entry.mtime > self.newest:
+            self.newest = entry.mtime
+
+    def row(self) -> dict[str, Any]:
+        newest = None
+        if self.newest is not None:
+            newest = datetime.fromtimestamp(self.newest, UTC).isoformat(timespec="seconds")
+        return {"path": self.path, "files": self.files, "bytes": self.bytes, "newest": newest}
+
+
+def summarize(found: Survey) -> dict[str, Any]:
+    """What ``found`` holds one level down (D-15): its own entries, then one row per first-level subdirectory.
+
+    Every entry is counted exactly once, so the rows add up to the survey's
+    totals. A symlink to a directory is an entry of its parent (it is moved as
+    the link, never entered); an empty subdirectory is a row counting nothing.
+    """
+    top = _Tally(found.rel)
+    below = {name: _Tally(os.path.join(found.rel, name)) for name in found.subdirs}
+    prefix = found.rel + os.sep
+    for entry in found.entries:
+        head, sep, _ = entry.rel.removeprefix(prefix).partition(os.sep)
+        if found.kind == "dir" and sep:
+            below.setdefault(head, _Tally(os.path.join(found.rel, head))).add(entry)
+        else:
+            top.add(entry)
+    return {"top_level": top.row(), "subdirs": [below[name].row() for name in sorted(below)]}
 
 
 def check_movable(found: Survey) -> None:
