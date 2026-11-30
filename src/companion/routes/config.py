@@ -95,12 +95,19 @@ async def get_config_file(request: web.Request) -> web.Response:
             raise web.HTTPForbidden(text=str(exc)) from exc
         except FileNotFoundError as exc:
             raise web.HTTPNotFound(text=str(exc)) from exc
-        except (ConfigYamlError, CircularIncludeError) as exc:
+        except ConfigYamlError as exc:
             # 422, not a bare 500 (hactl-companion #166, D-13): the request is fine, the file cannot be
-            # rendered resolved. Both messages are this service's own text: ConfigYamlError is built from
-            # ruamel's problem and mark, never from ruamel's str(), which quotes the source line.
-            logger.warning("GET /v1/config/file %s: %s", rel_path, exc, exc_info=exc)
-            raise web.HTTPUnprocessableEntity(text=str(exc)) from exc
+            # rendered resolved. The answer is composed here from the error's fields (file, ruamel's
+            # problem, line and column), never from str() of an exception, which CodeQL treats as
+            # stack-trace exposure and which, for ruamel's own error, quotes the source line.
+            logger.warning("GET /v1/config/file %s: YAML error", rel_path, exc_info=exc)
+            where = f" (line {exc.line}, column {exc.column})" if exc.line is not None else ""
+            raise web.HTTPUnprocessableEntity(text=f"{exc.location}: {exc.problem}{where}") from exc
+        except CircularIncludeError as exc:
+            logger.warning("GET /v1/config/file %s: circular include", rel_path, exc_info=exc)
+            raise web.HTTPUnprocessableEntity(
+                text=f"Circular include detected: {exc.location} is included again through its own includes"
+            ) from exc
     else:
         content = target.read_text(encoding="utf-8")
 

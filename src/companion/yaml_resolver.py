@@ -17,7 +17,19 @@ from companion.pathguard import confine, is_denied, is_denied_path
 
 
 class CircularIncludeError(Exception):
-    """Raised when a circular !include is detected."""
+    """Raised when a circular !include is detected.
+
+    Carries the config-relative ``location`` of the file included again, so a
+    route can answer from that field rather than from ``str()`` of the
+    exception (CodeQL py/stack-trace-exposure).
+    """
+
+    def __init__(self, location: str) -> None:
+        self.location = location
+        super().__init__(self.describe())
+
+    def describe(self) -> str:
+        return f"Circular include detected: {self.location} is included again through its own includes"
 
 
 class ConfigYamlError(YAMLError):
@@ -392,8 +404,7 @@ class YamlResolver:
         path = self._check_path(path)
         key = str(path)
         if key in visited:
-            msg = f"Circular include detected: {self._location(path)} is included again through its own includes"
-            raise CircularIncludeError(msg)
+            raise CircularIncludeError(self._location(path))
         visited.add(key)
 
         data = self._parse(path.read_text(encoding="utf-8"), path)
