@@ -43,6 +43,21 @@ _CONFIG_WRITE_SCHEMA = {
 # `PUT /v1/config/file` validates the way `DELETE /v1/config/file` does (C-6, D-7, D-9, hactl-companion #165):
 # Home Assistant answers `"result": "valid"` for an integration whose config is broken, so the verdict alone
 # kept exactly the writes it exists to undo.
+_CONFIG_FILE_DESC = (
+    "`resolve=false` answers the file's text as it is on disk. `resolve=true` (the default) parses it, inlines "
+    "every `!include` and `!include_dir_*` it names, and answers the result dumped back to YAML; `!secret`, "
+    "`!env_var` and `!input` keep their directive text.\n\n"
+    "A merge key whose value carries a tag, `<<: !include common.yaml` (ESPHome's way of merging a file into "
+    "a list item), is not a YAML merge here: `<<` is read as an ordinary key and its value as the include. "
+    "Resolved, the include's content stands under `<<:`, which reads back as the merge ESPHome makes. A merge "
+    "key with an untagged mapping, alias or list of mappings is a YAML merge as always (D-13).\n\n"
+    "Refused: 400 for a path outside the config directory or an unimplemented include tag (C-11); 403 for "
+    "the path guard (`secrets.yaml`, `.storage`, C-3) or an include leading out of the config directory; 404 "
+    "for a file or included file that is not there; **422** "
+    "when `resolve=true` cannot render the file: it, or a file it includes, is not valid YAML, or its "
+    "includes form a cycle. The 422 message names the file and the problem, and for a YAML error its line "
+    "and column; `resolve=false` still answers the text."
+)
 _CONFIG_WRITE_DESC = (
     "Writes the whole file. Dry run by default (C-4): the answer is a unified diff and nothing is written. On "
     "apply the prior content is backed up (C-5) and Home Assistant's `check_config` runs before and after the "
@@ -1356,7 +1371,11 @@ _LOGS_RESPONSE = {
                     "ts": {"type": "number"},
                     "level": {"type": "string"},
                     "name": {"type": "string"},
-                    "message": {"type": "string"},
+                    "message": {
+                        "type": "string",
+                        "description": "The formatted message; a record logged with an exception carries its "
+                        "traceback after a newline.",
+                    },
                 },
             },
         },
@@ -1434,6 +1453,7 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
     },
     ("GET", "/v1/config/file"): {
         "summary": "Read a config file (with optional !include resolution)",
+        "description": _CONFIG_FILE_DESC,
         "tags": ["config"],
         "parameters": [
             {"name": "path", "in": "query", "required": True, "schema": {"type": "string"}},
