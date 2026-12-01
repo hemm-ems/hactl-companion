@@ -77,7 +77,10 @@ caller-supplied config path (`routes/config.py`, `wiring.py`, `surgical.py`,
   `tests/test_resolver.py::test_resolve_include_of_storage_is_denied`,
   `tests/test_refgrep.py::test_storage_is_never_searched`,
   `::test_skipped_files_are_named_and_the_walk_goes_on` (an `!include` of
-  `secrets.yaml` is never searched, and is named in `skipped`)
+  `secrets.yaml` is never searched, and is named in `skipped`),
+  `tests/test_mentions.py::test_secrets_yaml_is_never_read_to_answer`,
+  `::test_the_config_entry_store_is_never_read_to_answer` (`skipped[].mentions`,
+  D-16, never reads a denied file to say whether it names an id)
 
 Amended 2026-11-29 (hactl #201): a route that moves a path resolves only its
 parent (`pathguard.confine_leaf`), so the guard is applied to the entry the

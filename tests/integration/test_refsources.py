@@ -292,3 +292,51 @@ def test_entities_enumerates_the_esphome_node_and_the_helper_options(
     # Without `sources` both ids are invisible: the gap #169 reported.
     assert not {SOURCE, ESPHOME_SOURCE} & {e["matched_value"] for e in plain["entities"]}
     assert "searched" not in plain
+
+
+MENTIONS_DIR = "esphome/ref247"
+
+
+def test_skipped_node_says_whether_it_mentions_the_ids(companion_url: str, ha_token: str, _ha_ready: None) -> None:
+    """hactl #247 (D-16), in the shipped image over the real /config volume.
+
+    The real house's node had a prose line without its `#` and `- <<: !include` items; it named none of the
+    ids a delete was about, and every reference check went partial. With `ids` it says so, per file.
+    """
+    headers = {"Authorization": f"Bearer {ha_token}"}
+    broken = "esphome:\n  name: ref247\npackages:\n  - <<: !include common.yaml\nthis note lost its hash\n"
+    files = {
+        f"{MENTIONS_DIR}/quiet.yaml": broken,
+        f"{MENTIONS_DIR}/names_it.yaml": broken + f"sensor:\n  - entity_id: {ESPHOME_SOURCE}\n",
+        f"{MENTIONS_DIR}/secrets.yaml": f"pw: {ESPHOME_SOURCE}\n",
+    }
+    _container_python(
+        "from pathlib import Path\n"
+        + "".join(
+            f"p = Path('/config') / {path!r}\np.parent.mkdir(parents=True, exist_ok=True)\np.write_text({body!r})\n"
+            for path, body in files.items()
+        )
+    )
+    try:
+        plain = requests.get(
+            f"{companion_url}/v1/ref/scan",
+            params={"target": ESPHOME_SOURCE, "sources": "esphome"},
+            headers=headers,
+            timeout=60,
+        )
+        asked = requests.get(
+            f"{companion_url}/v1/ref/scan",
+            params={"target": ESPHOME_SOURCE, "sources": "esphome", "ids": ESPHOME_SOURCE},
+            headers=headers,
+            timeout=60,
+        )
+        assert plain.status_code == 200, plain.text
+        assert asked.status_code == 200, asked.text
+        ours = [s for s in asked.json()["skipped"] if s["location"].startswith(MENTIONS_DIR)]
+        assert ours == [
+            {"location": f"{MENTIONS_DIR}/names_it.yaml", "reason": "unparseable", "mentions": True},
+            {"location": f"{MENTIONS_DIR}/quiet.yaml", "reason": "unparseable", "mentions": False},
+        ]
+        assert all("mentions" not in s for s in plain.json()["skipped"]), plain.json()["skipped"]
+    finally:
+        _container_python(f"import shutil\nshutil.rmtree('/config/{MENTIONS_DIR}', ignore_errors=True)\n")

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 
 from aiohttp import web
 
+from companion.mentions import check_ids
 from companion.params import parse_bool_param
 from companion.refgrep import GrepHit, GrepRequestError, grep_config
 from companion.refscan import SkipLog, skipped_fields
@@ -29,17 +30,22 @@ class RouteDef:
 
 
 async def get_ref_grep(request: web.Request) -> web.Response:
-    """GET /v1/ref/grep?term=...[&regex=true][&case_sensitive=true][&sources=...] — where a term appears.
+    """GET /v1/ref/grep?term=...[&regex=true][&case_sensitive=true][&sources=...][&ids=...] — where a term appears.
 
     ``truncated`` and ``total`` are always present: a capped answer is stated,
     never implied. ``skipped`` (present only when non-empty) names the config
     files the walk could not read. ``searched`` names every source covered.
+    ``ids`` adds ``mentions`` to each skipped file (D-16): a term can be a
+    pattern, so the ids it stands for are the caller's to name.
     """
     term = request.query.get("term", "")
     regex = parse_bool_param(request, "regex", default=False)
     case_sensitive = parse_bool_param(request, "case_sensitive", default=False)
     asked = "sources" in request.query
     sources, problem = check_sources(request.query.get("sources"))
+    if problem is not None:
+        raise web.HTTPBadRequest(text=problem)
+    ids, problem = check_ids(request.query.get("ids"))
     if problem is not None:
         raise web.HTTPBadRequest(text=problem)
 
@@ -86,7 +92,7 @@ async def get_ref_grep(request: web.Request) -> web.Response:
                 for s in result.sources
             ],
             **searched.fields(asked=asked),
-            **skipped_fields(skipped),
+            **skipped_fields(skipped, ids=ids, base=base),
         }
     )
 
