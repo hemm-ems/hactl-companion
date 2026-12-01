@@ -23,6 +23,7 @@ from typing import Any
 
 from aiohttp import web
 
+from companion.mentions import check_ids
 from companion.refscan import (
     EntityRef,
     ScanHit,
@@ -53,18 +54,22 @@ class RouteDef:
 
 
 async def get_ref_scan(request: web.Request) -> web.Response:
-    """GET /v1/ref/scan?target=...[&sources=...] — every literal reference to ``target``.
+    """GET /v1/ref/scan?target=...[&sources=...][&ids=...] — every literal reference to ``target``.
 
     ``skipped`` (present only when non-empty) names the config files the walk
     could not read: an empty ``hits`` list over such a config means "not found
     in what I read", not "not referenced anywhere". ``searched`` names the
     sources the answer covers; without ``sources`` that is ``config`` alone.
+    With ``ids``, each skipped file says whether its raw text names one (D-16).
     """
     target = request.query.get("target", "")
     if not target:
         raise web.HTTPBadRequest(text="Missing target parameter")
     asked = "sources" in request.query
     sources, problem = check_sources(request.query.get("sources"))
+    if problem is not None:
+        raise web.HTTPBadRequest(text=problem)
+    ids, problem = check_ids(request.query.get("ids"))
     if problem is not None:
         raise web.HTTPBadRequest(text=problem)
 
@@ -83,7 +88,7 @@ async def get_ref_scan(request: web.Request) -> web.Response:
             "target": target,
             "hits": [hit.wire(with_source=asked) for hit in hits],
             **searched.fields(asked=asked),
-            **skipped_fields(skipped),
+            **skipped_fields(skipped, ids=ids, base=base),
         }
     )
 
@@ -152,7 +157,8 @@ async def post_ref_replace(request: web.Request) -> web.Response:
 
     ``sources`` widens what is *searched*, never what is written (C-19): a hit in
     ``esphome`` or ``entries`` is reported in ``unwritable`` and left alone, so a
-    caller can refuse a rename that would leave it behind.
+    caller can refuse a rename that would leave it behind. ``ids`` adds
+    ``mentions`` to each skipped file, as on ``ref scan`` (D-16).
     """
     try:
         body = await request.json()
@@ -174,6 +180,12 @@ async def post_ref_replace(request: web.Request) -> web.Response:
     sources, problem = check_sources(raw_sources)
     if problem is not None:
         raise web.HTTPBadRequest(text=problem)
+    raw_ids = body.get("ids")
+    if raw_ids is not None and not isinstance(raw_ids, str):
+        raise web.HTTPBadRequest(text="'ids' must be a comma-separated string, e.g. \"sensor.a,sensor.b\"")
+    ids, problem = check_ids(raw_ids)
+    if problem is not None:
+        raise web.HTTPBadRequest(text=problem)
 
     base = request.app["config_base_path"]
     skipped = SkipLog()
@@ -191,7 +203,7 @@ async def post_ref_replace(request: web.Request) -> web.Response:
             "changes": changes,
             **searched.fields(asked=raw_sources is not None),
             **unwritable_fields(unwritable),
-            **skipped_fields(skipped),
+            **skipped_fields(skipped, ids=ids, base=base),
         }
     )
 

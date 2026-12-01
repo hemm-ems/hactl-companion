@@ -666,11 +666,25 @@ _SKIP_REASON_DESC = (
     "the OS, or for lying outside the config directory), `unparseable` (could not be turned into a "
     "tree), `circular` (include cycle)."
 )
+_SKIP_MENTIONS_DESC = (
+    "Present only when the request sent `ids`, and then only when this file's bytes could be read. "
+    "`true`: its raw text contains one of the `ids`, as a substring and ignoring case, so references to it may "
+    "be in what was not parsed. `false`: none of the `ids` is in the raw text in any reading tried "
+    "(UTF-8, UTF-16/32, YAML double-quote escapes decoded), so this file cannot hold a literal reference to "
+    "them. Absent: unknown. The file is missing, a directory, unreadable, outside the config directory or "
+    "refused by the path guard (`secrets.yaml` and `.storage` are never read to answer this), or it is a "
+    "config file that names an `!include` the walk never followed. A caller treats absent like `true`. "
+    "An id assembled at run time (`'sensor.' ~ name` in a template, an ESPHome `${substitution}`) is not "
+    "in any file's text, parsed or not."
+)
 
 
-def _skipped_schema() -> dict[str, Any]:
-    """A fresh `skipped` array schema per call (see the anchor/alias note above)."""
-    return {
+def _skipped_schema(*, mentions: bool = False) -> dict[str, Any]:
+    """A fresh `skipped` array schema per call (see the anchor/alias note above).
+
+    ``mentions``: the route takes ``ids`` and so can answer ``skipped[].mentions`` (D-16).
+    """
+    schema: dict[str, Any] = {
         "type": "array",
         "description": _SKIPPED_DESC,
         "items": {
@@ -687,6 +701,30 @@ def _skipped_schema() -> dict[str, Any]:
                 "reason": {"type": "string", "description": _SKIP_REASON_DESC},
             },
         },
+    }
+    if mentions:
+        schema["items"]["properties"]["mentions"] = {"type": "boolean", "description": _SKIP_MENTIONS_DESC}
+    return schema
+
+
+# hactl #247 (D-16): with `ids`, each skipped file says whether its raw text could name one of them, so a
+# caller can stop counting a file that cannot hide a reference to what it asked about. Opt-in on every route
+# that takes it, also where `target` or `old` is an id already, so a request without it is answered byte for
+# byte as before.
+_IDS_PARAM_DESC = (
+    "Comma-separated ids the caller is asking about (entity ids, typically). When sent, each `skipped` entry "
+    "carries `mentions`, saying whether that file's raw text contains one of them. Changes nothing else in the "
+    "answer. An empty value or an empty item is a 400."
+)
+
+
+def _ids_param() -> dict[str, Any]:
+    return {
+        "name": "ids",
+        "in": "query",
+        "required": False,
+        "schema": {"type": "string"},
+        "description": _IDS_PARAM_DESC,
     }
 
 
@@ -856,7 +894,7 @@ _REF_GREP_SCHEMA = {
             },
         },
         "searched": _searched_schema(),
-        "skipped": _skipped_schema(),
+        "skipped": _skipped_schema(mentions=True),
     },
 }
 _REF_GREP_DESC = (
@@ -897,7 +935,7 @@ _REF_SCAN_SCHEMA = {
             },
         },
         "searched": _searched_schema(),
-        "skipped": _skipped_schema(),
+        "skipped": _skipped_schema(mentions=True),
     },
 }
 _REF_ENTITIES_SCHEMA = {
@@ -996,7 +1034,7 @@ _REF_REPLACE_SCHEMA = {
                 },
             },
         },
-        "skipped": _skipped_schema(),
+        "skipped": _skipped_schema(mentions=True),
     },
 }
 _REF_REPLACE_BODY = {
@@ -1018,6 +1056,7 @@ _REF_REPLACE_BODY = {
                             "`unwritable`. Without `config` nothing is written at all."
                         ),
                     },
+                    "ids": {"type": "string", "description": _IDS_PARAM_DESC},
                 },
             },
         },
@@ -1710,6 +1749,7 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
         "parameters": [
             {"name": "target", "in": "query", "required": True, "schema": {"type": "string"}},
             _sources_param(" `entries` covers every config entry: a hit reports only `target` back."),
+            _ids_param(),
         ],
         "response_schema": _REF_SCAN_SCHEMA,
     },
@@ -1745,6 +1785,7 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
                 + ". Those flows keep the whole user input in `options` and ask for no credential; this route "
                 "returns the matching text and accepts a regex, and other integrations keep API keys in options."
             ),
+            _ids_param(),
         ],
         "response_schema": _REF_GREP_SCHEMA,
     },

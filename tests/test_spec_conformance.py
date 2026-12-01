@@ -223,6 +223,22 @@ def _seed_ref_sources(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None
 ALL_SOURCES_PARAM = "config,esphome,entries"
 
 
+def _seed_ref_mentions(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An ESPHome node that does not parse, and does not name ``sensor.gone`` (D-16).
+
+    ``skipped[].mentions`` exists only when a request sends ``ids`` and a skipped
+    file's bytes can be read; the config graph's own skips (a missing include,
+    ``secrets.yaml``) never carry it, so only a node reaches it.
+    """
+    node = config_dir / "esphome" / "bad.yaml"
+    node.parent.mkdir(parents=True, exist_ok=True)
+    node.write_text("esphome:\n  name: n\nthis note lost its hash\nx: [\n", encoding="utf-8")
+
+
+#: What the ``mentions`` probes expect back, spelled once for the three routes that take ``ids``.
+MENTIONS_PROBE_EXPECT = [{"location": "esphome/bad.yaml", "reason": "unparseable", "mentions": False}]
+
+
 def _seed_orphan_tree(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (config_dir / "notebooks" / "sub").mkdir(parents=True, exist_ok=True)
     (config_dir / "notebooks" / "a.ipynb").write_text("{}\n", encoding="utf-8")
@@ -639,6 +655,12 @@ RESPONSE_PROBES: dict[tuple[str, str], tuple[Probe, ...]] = {
             expect={"skipped": SKIPPED_PROBE_EXPECT},
         ),
         Probe(f"/v1/ref/grep?term=sensor.gone&sources={ALL_SOURCES_PARAM}", label="sources", setup=_seed_ref_sources),
+        Probe(
+            "/v1/ref/grep?term=sensor.gone&sources=esphome&ids=sensor.gone",
+            label="mentions",
+            setup=_seed_ref_mentions,
+            expect={"skipped": MENTIONS_PROBE_EXPECT},
+        ),
     ),
     # Second probe on each ref route: `skipped[]` is emitted only when the walk
     # could not read the whole config graph, and all three routes must report it.
@@ -651,6 +673,12 @@ RESPONSE_PROBES: dict[tuple[str, str], tuple[Probe, ...]] = {
             expect={"skipped": SKIPPED_PROBE_EXPECT},
         ),
         Probe(f"/v1/ref/scan?target=sensor.gone&sources={ALL_SOURCES_PARAM}", label="sources", setup=_seed_ref_sources),
+        Probe(
+            "/v1/ref/scan?target=sensor.gone&sources=esphome&ids=sensor.gone",
+            label="mentions",
+            setup=_seed_ref_mentions,
+            expect={"skipped": MENTIONS_PROBE_EXPECT},
+        ),
     ),
     ("GET", "/v1/ref/entities"): (
         Probe("/v1/ref/entities"),
@@ -693,6 +721,19 @@ RESPONSE_PROBES: dict[tuple[str, str], tuple[Probe, ...]] = {
             label="sources",
             setup=_seed_ref_sources,
             json_body={"old": "sensor.gone", "new": "sensor.new", "dry_run": True, "sources": ALL_SOURCES_PARAM},
+        ),
+        Probe(
+            "/v1/ref/replace",
+            label="mentions",
+            setup=_seed_ref_mentions,
+            json_body={
+                "old": "sensor.gone",
+                "new": "sensor.new",
+                "dry_run": True,
+                "sources": "esphome",
+                "ids": "sensor.gone",
+            },
+            expect={"skipped": MENTIONS_PROBE_EXPECT},
         ),
     ),
     ("GET", "/v1/config/templates"): (Probe("/v1/config/templates"),),

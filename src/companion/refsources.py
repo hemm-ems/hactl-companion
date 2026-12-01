@@ -65,6 +65,7 @@ from companion.refscan import (
     EntityRef,
     ScanHit,
     SkipLog,
+    SkipOrigin,
     _record_skip,
     _scan_tree,
     _target_pattern,
@@ -331,19 +332,22 @@ def iter_esphome_trees(
         location = _location(abs_path, base_path)
         if is_denied(abs_path.name):
             continue
+        # A node stands alone: this walk lists every node file itself and follows no include,
+        # so an unread node hides nothing but its own text (D-16).
+        origin = SkipOrigin(abs_path)
         try:
             confined = confine(base_path, abs_path)
             if is_denied_path(confined, base_path):
                 raise PermissionError(location)
             text = confined.read_text(encoding="utf-8")
         except UnicodeDecodeError:  # before ValueError, which it subclasses
-            _record_skip(skipped, location, SKIP_UNPARSEABLE)
+            _record_skip(skipped, location, SKIP_UNPARSEABLE, origin)
             continue
         except FileNotFoundError:
-            _record_skip(skipped, location, SKIP_MISSING)
+            _record_skip(skipped, location, SKIP_MISSING, origin)
             continue
         except (ValueError, OSError):  # outside the config dir; refused; permissions
-            _record_skip(skipped, location, SKIP_UNREADABLE)
+            _record_skip(skipped, location, SKIP_UNREADABLE, origin)
             continue
         try:
             tree = load_esphome_tree(text)
@@ -352,11 +356,11 @@ def iter_esphome_trees(
             # mystery (hactl-companion #166). Built from ruamel's problem and mark, never its str(),
             # which quotes the source line.
             logger.warning("esphome source skipped: %s", ConfigYamlError.from_error(location, exc))
-            _record_skip(skipped, location, SKIP_UNPARSEABLE)
+            _record_skip(skipped, location, SKIP_UNPARSEABLE, origin)
             continue
         except RecursionError:
             logger.warning("esphome source skipped: %s: nested too deeply to read", location)
-            _record_skip(skipped, location, SKIP_UNPARSEABLE)
+            _record_skip(skipped, location, SKIP_UNPARSEABLE, origin)
             continue
         if row is not None:
             row.count += 1

@@ -31,13 +31,14 @@ from __future__ import annotations
 import re
 from collections import deque
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
 from ruamel.yaml.scalarstring import ScalarString
 
 from companion.backups import make_backup
+from companion.mentions import skip_mentions
 from companion.surgical import splice_leaves, write_fields
 from companion.yaml_resolver import (
     INCLUDE_TAGS,
@@ -136,9 +137,31 @@ SKIP_CIRCULAR = "circular"  # an include cycle
 
 
 @dataclass(frozen=True)
+class SkipOrigin:
+    """Where a skip came from, kept off the wire: what ``mentions`` (D-16) needs to read the file again.
+
+    ``path`` is the file the walk tried to open, absolute, or ``None`` where
+    there is no single file to read (a directory, an include target outside the
+    config directory, the config-entry store). It is the walk's own path, never
+    one rebuilt from ``location``: ``location`` falls back to a bare file name
+    for a path outside the config directory, and a same-named file inside it is
+    a different file. ``follows_includes`` is true for the ``config`` walk, whose
+    unread file's includes went unread with it.
+    """
+
+    path: Path | None
+    follows_includes: bool = False
+
+
+_NO_ORIGIN = SkipOrigin(None)
+
+
+@dataclass(frozen=True)
 class SkippedFile:
     location: str  # config-relative path of the file or directory, e.g. "packages/energy.yaml"
     reason: str  # one of SKIP_* above
+    # Every place this record came from (D-16); not part of its identity.
+    origins: frozenset[SkipOrigin] = field(default=frozenset(), compare=False)
 
 
 class SkipLog:
@@ -161,13 +184,16 @@ class SkipLog:
     __slots__ = ("_records",)
 
     def __init__(self) -> None:
-        self._records: set[tuple[str, str]] = set()
+        self._records: dict[tuple[str, str], set[SkipOrigin]] = {}
 
-    def record(self, location: str, reason: str) -> None:
-        self._records.add((location, reason))
+    def record(self, location: str, reason: str, origin: SkipOrigin | None = None) -> None:
+        self._records.setdefault((location, reason), set()).add(origin or _NO_ORIGIN)
 
     def files(self) -> list[SkippedFile]:
-        return [SkippedFile(location, reason) for location, reason in sorted(self._records)]
+        return [
+            SkippedFile(location, reason, frozenset(self._records[(location, reason)]))
+            for location, reason in sorted(self._records)
+        ]
 
     def __bool__(self) -> bool:
         return bool(self._records)
@@ -176,7 +202,9 @@ class SkipLog:
         return len(self._records)
 
 
-def skipped_fields(skipped: SkipLog | None) -> dict[str, Any]:
+def skipped_fields(
+    skipped: SkipLog | None, *, ids: tuple[str, ...] | None = None, base: str | Path | None = None
+) -> dict[str, Any]:
     """The wire fields a config-walking route adds for what it could not read.
 
     ``skipped`` is **absent** — not empty, not null — when the walk read the
@@ -187,16 +215,29 @@ def skipped_fields(skipped: SkipLog | None) -> dict[str, Any]:
     One helper rather than one literal per route, for the same reason
     :func:`companion.core_api.reload_fields` is one: "absent unless abnormal" is
     the kind of rule that gets re-derived correctly n-1 times (#94).
+
+    With ``ids`` (the request's own, D-16) each entry also says whether the
+    file's raw text contains one of them (``mentions``), or leaves the field out
+    when that cannot be known; :mod:`companion.mentions` decides which. Without
+    ``ids`` the entries are exactly what they were.
     """
     if not skipped:
         return {}
-    return {"skipped": [{"location": f.location, "reason": f.reason} for f in skipped.files()]}
+    rows: list[dict[str, Any]] = []
+    for f in skipped.files():
+        row: dict[str, Any] = {"location": f.location, "reason": f.reason}
+        if ids is not None and base is not None:
+            mentions = skip_mentions(f.origins, ids, base)
+            if mentions is not None:
+                row["mentions"] = mentions
+        rows.append(row)
+    return {"skipped": rows}
 
 
-def _record_skip(skipped: SkipLog | None, location: str, reason: str) -> None:
+def _record_skip(skipped: SkipLog | None, location: str, reason: str, origin: SkipOrigin | None = None) -> None:
     """Note one unread file, if the caller asked to be told. Never alters the walk."""
     if skipped is not None:
-        skipped.record(location, reason)
+        skipped.record(location, reason, origin)
 
 
 class _Unread:
@@ -211,7 +252,7 @@ class _Unread:
 _UNREAD = _Unread()
 
 
-def _load_or_skip(resolver: YamlResolver, rel: str, location: str, skipped: SkipLog | None) -> Any:
+def _load_or_skip(resolver: YamlResolver, rel: str, location: str, abs_path: Path, skipped: SkipLog | None) -> Any:
     """Parse one file, or return :data:`_UNREAD` having recorded why it was not read.
 
     The single classification site: both walkers call it, so the read path and
@@ -230,16 +271,17 @@ def _load_or_skip(resolver: YamlResolver, rel: str, location: str, skipped: Skip
     them, and a branch that is caught but unnamed is how a reason goes missing
     later.
     """
+    origin = SkipOrigin(abs_path, follows_includes=True)
     try:
         return resolver.load(rel, resolve=False)
     except FileNotFoundError:
-        _record_skip(skipped, location, SKIP_MISSING)
+        _record_skip(skipped, location, SKIP_MISSING, origin)
     except PermissionError:
-        _record_skip(skipped, location, SKIP_UNREADABLE)
+        _record_skip(skipped, location, SKIP_UNREADABLE, origin)
     except CircularIncludeError:
-        _record_skip(skipped, location, SKIP_CIRCULAR)
+        _record_skip(skipped, location, SKIP_CIRCULAR, origin)
     except ValueError:
-        _record_skip(skipped, location, SKIP_UNPARSEABLE)
+        _record_skip(skipped, location, SKIP_UNPARSEABLE, origin)
     return _UNREAD
 
 
@@ -334,7 +376,7 @@ def iter_config_trees(
                 on_read(location)
             continue
 
-        data = _load_or_skip(resolver, rel, location, skipped)
+        data = _load_or_skip(resolver, rel, location, abs_path, skipped)
         if data is _UNREAD:
             continue
         if on_read is not None:
@@ -563,7 +605,7 @@ def replace_yaml_literal(
         seen.add(str(abs_path))
 
         # Missing / denied (e.g. secrets.yaml) / circular — skip, never write.
-        data = _load_or_skip(resolver, rel, location, skipped)
+        data = _load_or_skip(resolver, rel, location, abs_path, skipped)
         if data is _UNREAD:
             continue
         if on_read is not None:
