@@ -33,6 +33,8 @@ Endpoint = home.example.com:51826
 AllowedIPs = 0.0.0.0/0
 """
 
+_DNS_ERROR = "DNS resolution failed for endpoint(s): home.example.com"
+
 
 @pytest.fixture
 def wg_conf_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -182,7 +184,7 @@ class TestReconcileEnabled:
         ):
             result = await reconcile(opts, fallback_dir=fallback_dir)
         assert isinstance(result, StartupPending)
-        assert "home.example.com" in result.error
+        assert result.error == _DNS_ERROR
         # wg-quick must NOT be called
         assert not any("wg-quick" in str(c.args) for c in run_cmd.call_args_list)
         assert any("DNS resolution failed" in rec.message for rec in caplog.records)
@@ -487,7 +489,7 @@ class TestStartupRetry:
     async def test_dns_back_brings_the_tunnel_up(self, rig: _Rig) -> None:
         async with _serving(await self._pending()) as (monitor, forward):
             await _until(lambda: wg_supervisor.retry_status("wg0").get("attempt", 0) >= 4)
-            assert "home.example.com" in str(wg_supervisor.retry_status("wg0")["last_error"])
+            assert wg_supervisor.retry_status("wg0")["last_error"] == _DNS_ERROR
             assert rig.ups() == 0
             rig.dns = True
             await _until(lambda: not wg_supervisor.retry_status("wg0")["running"])
@@ -520,7 +522,8 @@ class TestStartupRetry:
         pushed = _HOSTNAME_CONF.replace("home.example.com", "new.example.com")
         wg.save_config("wg0", pushed, persist_dir=fallback_dir)
         async with _serving(pending) as (monitor, _):
-            await _until(lambda: "new.example.com" in str(wg_supervisor.retry_status("wg0")["last_error"]))
+            error = _DNS_ERROR.replace("home.", "new.")
+            await _until(lambda: wg_supervisor.retry_status("wg0")["last_error"] == error)
             rig.dns = True
             await _until(lambda: not wg_supervisor.retry_status("wg0")["running"])
             monitor.assert_called_once_with("wg0", pushed)

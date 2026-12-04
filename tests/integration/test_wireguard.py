@@ -447,13 +447,17 @@ class TestWireGuardFlow:
             check=True,
             timeout=10,
         )
-        # Backoff 5 s, 10 s, 30 s, plus slow lookups: well inside 75 s.
+        # Backoff 5 s, 10 s, 30 s, plus slow lookups: well inside 75 s. Wait for the
+        # forward, not for "active": the interface is there first, and the forward
+        # asks the Supervisor for HA's port before it listens (5 s in this rig,
+        # which has none).
         deadline = time.monotonic() + 75
-        while time.monotonic() < deadline and _status()["state"] != "active":
+        while True:
+            up = _status()
+            if up["state"] == "active" and up["ha_forward"]["running"]:
+                break
+            assert time.monotonic() < deadline, f"tunnel never came up after DNS returned: {up}"
             time.sleep(1)
-        time.sleep(3)  # handshake + forward
-        up = _status()
-        assert up["state"] == "active", f"tunnel never came up after DNS returned: {up}"
         assert up["monitor"]["running"] is True, "dyndns monitor missing after a late start"
         ha = _ha_api_through_tunnel()
         assert ha.returncode == 0, f"HA not reachable through the late tunnel: {ha.stderr}"
@@ -539,7 +543,9 @@ class TestDyndns:
             )
 
         def _poison() -> None:
-            _write_hosts(orig_hosts.replace(real_ip, bad_ip))
+            # Docker's own DNS answers for wg-server, so the name needs an entry of its
+            # own; the replace covers a name an earlier test mapped to the real server.
+            _write_hosts(orig_hosts.replace(real_ip, bad_ip) + f"{bad_ip} wg-server\n")
 
         def _restore() -> None:
             _write_hosts(orig_hosts)
