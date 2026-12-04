@@ -1513,7 +1513,7 @@ _WG_STATUS_RESPONSE = {
             "description": (
                 "Only when `state` is `inactive`: whether the add-on is still trying to start this tunnel. With "
                 "`vpn.enabled` on, a start that failed on DNS or in `wg-quick up` is repeated with backoff "
-                '(5 s up to 1 h) until it works. `{"running": false}` alone when nothing is being retried.'
+                '(5 s up to 5 min) until it works. `{"running": false}` alone when nothing is being retried.'
             ),
             "properties": {
                 "running": {"type": "boolean"},

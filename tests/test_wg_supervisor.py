@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from aiohttp import web
 
-from companion import wg, wg_monitor, wg_supervisor
+from companion import wg, wg_supervisor
 from companion.wg_supervisor import ReconcileResult, StartupPending, VPNOptions, load_options, reconcile
 
 # Normalized form (no inter-section blank line) so it round-trips byte-for-byte
@@ -448,7 +448,7 @@ def rig(wg_conf_dir: Path, fallback_dir: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(wg_supervisor, "_FALLBACK_DIR", fallback_dir)
     monkeypatch.setattr(wg_supervisor, "_watch_connection", AsyncMock())
     monkeypatch.setattr(wg_supervisor, "_retries", {})
-    monkeypatch.setattr(wg_monitor, "_BACKOFF", (0.01,))
+    monkeypatch.setattr(wg_supervisor, "_STARTUP_BACKOFF", (0.01,))
     return r
 
 
@@ -565,12 +565,28 @@ class TestStartupRetry:
         assert wg_supervisor.retry_status("wg0") == {"running": False}
 
     async def test_status_counts_down(self, rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(wg_monitor, "_BACKOFF", (60,))
+        monkeypatch.setattr(wg_supervisor, "_STARTUP_BACKOFF", (60,))
         async with _serving(await self._pending()):
             await _until(lambda: wg_supervisor.retry_status("wg0").get("next_retry_secs") is not None)
             st = wg_supervisor.retry_status("wg0")
         assert st["attempt"] == 1
         assert 55 <= int(str(st["next_retry_secs"])) <= 60
+
+    async def test_backoff_ends_at_five_minutes_and_repeats(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Not the monitor's hour: until the tunnel is up there may be no way in."""
+        pending = StartupPending(VPNOptions(enabled=True, tunnel="wg0", config=""), _DNS_ERROR)
+        delays: list[float] = []
+
+        async def _sleep(delay: float) -> None:
+            delays.append(delay)
+            if len(delays) == 8:
+                raise asyncio.CancelledError
+
+        monkeypatch.setattr(wg_supervisor, "reconcile", AsyncMock(return_value=pending))
+        monkeypatch.setattr(wg_supervisor.asyncio, "sleep", _sleep)
+        with pytest.raises(asyncio.CancelledError):
+            await wg_supervisor._retry_startup(pending.opts, wg_supervisor._RetryState(last_error=_DNS_ERROR))
+        assert delays == [5, 10, 30, 60, 120, 300, 300, 300]
 
     @pytest.mark.parametrize("config", ["", "garbage"])
     async def test_permanent_failures_are_final(self, rig: _Rig, config: str) -> None:

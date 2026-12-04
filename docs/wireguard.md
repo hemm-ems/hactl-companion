@@ -275,8 +275,8 @@ Configuration tab: the add-on reconciles the tunnel up on every (re)start, so af
 host reboot the tunnel comes back as soon as the add-on starts.
 
 If that start fails because DNS is not available yet or `wg-quick up` fails, the add-on
-repeats it in the background with the monitor's backoff (5 s → 10 s → 30 s → 60 s → … up to
-1 h) and never gives up. Once the tunnel is up, the endpoint monitor and the HA forward start
+repeats it in the background (after 5 s → 10 s → 30 s → 60 s → 2 min, then every 5 min) and
+never gives up. Once the tunnel is up, the endpoint monitor and the HA forward start
 as usual. A missing or refused config is final: fix it and restart the add-on.
 
 Transient
@@ -324,7 +324,7 @@ After a successful start, the add-on runs a background monitor for every peer wh
 ```bash
 uv run pytest tests/test_wireguard.py tests/test_wg_dns.py tests/test_wg_monitor.py tests/test_wg_supervisor.py -v
 ```
-161 tests covering: validation, config parsing (raw + JSON), `wg show` output parsing, start/stop/status with mocked subprocess, auth enforcement, command injection prevention, DNS pre-flight check, hostname peer parsing, monitor liveness/backoff/reconnect logic, startup reconcile and its retries.
+162 tests covering: validation, config parsing (raw + JSON), `wg show` output parsing, start/stop/status with mocked subprocess, auth enforcement, command injection prevention, DNS pre-flight check, hostname peer parsing, monitor liveness/backoff/reconnect logic, startup reconcile and its retries.
 
 ### Integration Tests
 ```bash

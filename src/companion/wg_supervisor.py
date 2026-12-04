@@ -34,6 +34,10 @@ _FALLBACK_DIR = paths.hactl_dir()
 _CONNECT_TIMEOUT: float = 15.0
 _CONNECT_INTERVAL: float = 1.0
 
+# Delays between attempts to start the tunnel; the last one repeats. Capped well
+# below the monitor's hour: until the tunnel is up there may be no way in at all.
+_STARTUP_BACKOFF: tuple[float, ...] = (5, 10, 30, 60, 120, 300)
+
 
 @dataclass
 class VPNOptions:
@@ -281,10 +285,9 @@ def register_startup_retry(app: web.Application, pending: StartupPending) -> Non
 
 
 async def _retry_startup(opts: VPNOptions, state: _RetryState) -> None:
-    """Repeat reconcile on the monitor's backoff until the tunnel is up."""
+    """Repeat reconcile with backoff until the tunnel is up. Never gives up."""
     tunnel = opts.tunnel
-    backoff = wg_monitor._BACKOFF
-    for delay in itertools.chain(backoff, itertools.repeat(backoff[-1])):
+    for delay in itertools.chain(_STARTUP_BACKOFF, itertools.repeat(_STARTUP_BACKOFF[-1])):
         logger.info("wg %s: next start attempt in %ds", tunnel, int(delay))
         state.next_retry_ts = time.time() + delay
         await asyncio.sleep(delay)
