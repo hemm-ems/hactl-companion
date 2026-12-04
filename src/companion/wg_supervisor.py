@@ -12,10 +12,13 @@ point for bringing it up.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import itertools
 import json
 import logging
 import time
-from dataclasses import dataclass
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from aiohttp import web
@@ -30,6 +33,10 @@ _FALLBACK_DIR = paths.hactl_dir()
 # How long to wait for the first handshake before warning the tunnel didn't connect.
 _CONNECT_TIMEOUT: float = 15.0
 _CONNECT_INTERVAL: float = 1.0
+
+# Delays between attempts to start the tunnel; the last one repeats. Capped well
+# below the monitor's hour: until the tunnel is up there may be no way in at all.
+_STARTUP_BACKOFF: tuple[float, ...] = (5, 10, 30, 60, 120, 300)
 
 
 @dataclass
@@ -48,6 +55,30 @@ class ReconcileResult:
     tunnel: str
     conf_text: str
     forward_ha: bool = True
+
+
+@dataclass
+class StartupPending:
+    """The tunnel should be up but is not, for a reason that can pass by itself."""
+
+    opts: VPNOptions
+    error: str
+
+
+@dataclass
+class _RetryState:
+    """A startup being retried in the server's loop."""
+
+    last_error: str
+    attempt: int = 1  # attempts made; the first is the one before serving
+    next_retry_ts: float | None = None  # None while an attempt runs
+    task: asyncio.Task[None] | None = None
+    # Held by an attempt and by a REST start/stop, so they never run wg-quick at once.
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+# Startups still being retried, by tunnel. Gone once the tunnel is up.
+_retries: dict[str, _RetryState] = {}
 
 
 def load_options(path: Path = _OPTIONS_PATH) -> VPNOptions | None:
@@ -105,13 +136,16 @@ def _resolve_conf_text(opts: VPNOptions, fallback_dir: Path) -> str:
     return ""
 
 
-async def reconcile(opts: VPNOptions, *, fallback_dir: Path = _FALLBACK_DIR) -> ReconcileResult | None:
+async def reconcile(opts: VPNOptions, *, fallback_dir: Path = _FALLBACK_DIR) -> ReconcileResult | StartupPending | None:
     """Bring the tunnel state into line with ``opts``.
 
     Returns a :class:`ReconcileResult` when a tunnel is up (so the server loop
-    can start the dyndns monitor and confirm the connection), else ``None``.
-    Never raises — failures are logged so the rest of the add-on can still come
-    up. ``enabled=False`` is the master kill-switch.
+    can start the dyndns monitor and confirm the connection), a
+    :class:`StartupPending` when it should be up but could not be started yet
+    (DNS, ``wg-quick up``), and ``None`` when there is nothing to start: VPN
+    off, no config, or a config that is refused. Never raises — failures are
+    logged so the rest of the add-on can still come up. ``enabled=False`` is the
+    master kill-switch.
 
     Post-up work (monitor + connection watch) is intentionally NOT done here:
     this runs under ``asyncio.run`` in __main__, whose loop is closed right
@@ -150,29 +184,35 @@ async def reconcile(opts: VPNOptions, *, fallback_dir: Path = _FALLBACK_DIR) -> 
         # Persist the resolved config to the canonical location (keeps the file
         # in sync when it came from vpn.config) and materialize /etc/wireguard.
         wg.save_config(opts.tunnel, conf_text, persist_dir=fallback_dir)
+        # From here on the file is what counts. A retry that still carried
+        # vpn.config would overwrite a config pushed over REST in the meantime.
+        opts = replace(opts, config="")
 
         failed = await wg._resolve_endpoint_hostnames(conf_text)
         if failed:
-            logger.warning(
-                "DNS resolution failed for endpoint(s): %s; tunnel not started",
-                ", ".join(failed),
-            )
-            return None
+            error = f"DNS resolution failed for endpoint(s): {', '.join(failed)}"
+            logger.warning("%s; tunnel not started", error)
+            return StartupPending(opts, error)
 
         if not await wg._is_interface_up(opts.tunnel):
             logger.info("vpn.enabled=true; bringing tunnel %s up", opts.tunnel)
-            rc, _, stderr = await wg._run_wg_cmd("wg-quick", "up", opts.tunnel)
+            try:
+                rc, _, stderr = await wg._run_wg_cmd("wg-quick", "up", opts.tunnel)
+            except web.HTTPGatewayTimeout as exc:
+                await wg.discard_half_started(opts.tunnel)
+                rc, stderr = -1, exc.text or ""
             if rc != 0:
-                logger.warning("wg-quick up %s failed (rc=%s): %s", opts.tunnel, rc, stderr.strip())
-                return None
+                error = f"wg-quick up {opts.tunnel} failed (rc={rc}): {wg.quick_error(stderr)}"
+                logger.warning("%s", error)
+                return StartupPending(opts, error)
         else:
             logger.info("tunnel %s already up; left in place", opts.tunnel)
 
         await _log_up_summary(opts.tunnel)
         return ReconcileResult(tunnel=opts.tunnel, conf_text=conf_text, forward_ha=opts.forward_ha)
-    except Exception:
+    except Exception as exc:
         logger.exception("VPN reconcile failed for tunnel %s", opts.tunnel)
-        return None
+        return StartupPending(opts, f"unexpected {type(exc).__name__}") if opts.enabled else None
 
 
 async def _log_up_summary(tunnel: str) -> None:
@@ -219,6 +259,88 @@ def register_startup_tasks(app: web.Application, tunnel: str, conf_text: str, *,
 
     app.on_startup.append(_on_startup)
     app.on_cleanup.append(_on_cleanup)
+
+
+def register_startup_retry(app: web.Application, pending: StartupPending) -> None:
+    """Keep trying to start the tunnel in the server's loop, until it is up (#160).
+
+    Without this a network that is down for the second the add-on starts in
+    costs the tunnel until someone restarts the add-on, and whoever would do
+    that remotely needs the tunnel.
+    """
+    tunnel = pending.opts.tunnel
+
+    async def _on_startup(_app: web.Application) -> None:
+        state = _RetryState(last_error=pending.error)
+        _retries[tunnel] = state
+        state.task = asyncio.create_task(_retry_startup(pending.opts, state), name=f"wg-startup-{tunnel}")
+
+    async def _on_cleanup(_app: web.Application) -> None:
+        cancel_retry(tunnel)
+        wg_monitor.stop_monitor(tunnel)
+        await ha_forward.stop(tunnel)
+
+    app.on_startup.append(_on_startup)
+    app.on_cleanup.append(_on_cleanup)
+
+
+async def _retry_startup(opts: VPNOptions, state: _RetryState) -> None:
+    """Repeat reconcile with backoff until the tunnel is up. Never gives up."""
+    tunnel = opts.tunnel
+    for delay in itertools.chain(_STARTUP_BACKOFF, itertools.repeat(_STARTUP_BACKOFF[-1])):
+        logger.info("wg %s: next start attempt in %ds", tunnel, int(delay))
+        state.next_retry_ts = time.time() + delay
+        await asyncio.sleep(delay)
+        async with state.lock:
+            state.next_retry_ts = None
+            state.attempt += 1
+            result = await reconcile(opts, fallback_dir=_FALLBACK_DIR)
+            if isinstance(result, StartupPending):
+                opts, state.last_error = result.opts, result.error
+                continue
+            if result is not None:
+                wg_monitor.start_monitor(tunnel, result.conf_text)
+                if result.forward_ha:
+                    await ha_forward.start(tunnel, result.conf_text)
+            # Up, or the config is gone or refused by now (reconcile logged which).
+            _retries.pop(tunnel, None)
+        if result is not None:
+            await _watch_connection(tunnel)
+        return
+
+
+def cancel_retry(tunnel: str) -> bool:
+    """Stop retrying the startup of ``tunnel``; True if it was being retried."""
+    state = _retries.pop(tunnel, None)
+    if state is None:
+        return False
+    if state.task is not None:
+        state.task.cancel()
+    return True
+
+
+@contextlib.asynccontextmanager
+async def exclusive(tunnel: str) -> AsyncIterator[None]:
+    """Wait out a startup attempt in progress, and keep the next one out."""
+    state = _retries.get(tunnel)
+    if state is None:
+        yield
+        return
+    async with state.lock:
+        yield
+
+
+def retry_status(tunnel: str) -> dict[str, object]:
+    """Startup retry state for ``GET /v1/wireguard/status``."""
+    state = _retries.get(tunnel)
+    if state is None:
+        return {"running": False}
+    return {
+        "running": True,
+        "attempt": state.attempt,
+        "next_retry_secs": max(0, int(state.next_retry_ts - time.time())) if state.next_retry_ts else None,
+        "last_error": state.last_error,
+    }
 
 
 async def _watch_connection(

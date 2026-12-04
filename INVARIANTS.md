@@ -818,6 +818,22 @@ never listed, never reused as an id; a second restore of the id is a 409.
   (the inode kept on the rig; a validated `packages/` member restored with the
   config valid)
 
+## C-21 — A tunnel that should be up is never given up on
+
+With `vpn.enabled` on and a usable config, a start that fails on something that
+can pass by itself (DNS, `wg-quick up`) is repeated until it works, and whatever
+runs after a start at boot (the endpoint monitor, the HA forward) runs after a
+late one too. Only "VPN off", "no config", "config refused" and an explicit
+`POST /v1/wireguard/stop` end it. The tunnel is often the only way in, so nobody
+may be able to restart the add-on. An interface counts as a started tunnel only
+when `wg-quick up` finished: a run killed by the timeout has its interface
+removed, or the next attempt would take the remains for a success.
+
+- Enforced by: `tests/test_wg_supervisor.py::TestStartupRetry`,
+  `tests/test_wireguard.py::TestRoutesDuringStartupRetry`, `tests/test_main.py`,
+  and `make test-wg` (an add-on start with DNS down; the tunnel and HA behind it
+  are reachable once DNS is back, with no REST call and no restart)
+
 ---
 
 Client-side counterparts (retry idempotency, CLI confirm gate, vendored-spec

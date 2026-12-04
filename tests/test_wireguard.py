@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from aiohttp import web
 
+from companion import wg_supervisor
 from companion.wg import (
     _conf_from_json,
     _humanize_age,
@@ -441,6 +444,97 @@ class TestPostStop:
         assert resp.status == 409
 
 
+class _RouteRig:
+    """Stateful stand-in for the interface behind the routes."""
+
+    def __init__(self) -> None:
+        self.up = False
+        self.calls: list[tuple[str, ...]] = []
+        self.up_result: tuple[int, str, str] | Exception = (0, "", "")
+
+    async def is_up(self, tunnel: str) -> bool:
+        return self.up
+
+    async def run(self, *args: str, timeout: int = 30) -> tuple[int, str, str]:
+        self.calls.append(args)
+        if args[:2] == ("wg-quick", "up"):
+            self.up = True
+            if isinstance(self.up_result, Exception):
+                raise self.up_result
+            return self.up_result
+        if args[:2] == ("wg-quick", "down"):
+            self.up = False
+        return (0, "", "")
+
+
+class TestRoutesDuringStartupRetry:
+    """REST start/stop while the add-on is still retrying the startup (#160)."""
+
+    @pytest.fixture
+    def rig(self, _wg_config_dir, monkeypatch: pytest.MonkeyPatch) -> _RouteRig:
+        r = _RouteRig()
+        TestPostStart()._persist(_wg_config_dir)
+        for mod in ("companion.routes.wireguard", "companion.wg"):
+            monkeypatch.setattr(f"{mod}._is_interface_up", r.is_up)
+            monkeypatch.setattr(f"{mod}._run_wg_cmd", r.run)
+        monkeypatch.setattr("companion.routes.wireguard.wg_monitor.start_monitor", lambda *a: None)
+        monkeypatch.setattr("companion.routes.wireguard.ha_forward.start", AsyncMock())
+        return r
+
+    @pytest.fixture
+    async def retry(self, monkeypatch: pytest.MonkeyPatch):
+        state = wg_supervisor._RetryState(last_error="DNS resolution failed")
+        state.task = asyncio.create_task(asyncio.sleep(3600))
+        monkeypatch.setattr(wg_supervisor, "_retries", {"wg0": state})
+        yield state
+        state.task.cancel()
+
+    async def test_start_takes_over_from_the_retry(self, client, auth_headers, rig, retry) -> None:
+        resp = await client.post("/v1/wireguard/start?tunnel=wg0", headers=auth_headers)
+        assert resp.status == 200
+        assert "wg0" not in wg_supervisor._retries
+        with pytest.raises(asyncio.CancelledError):
+            await retry.task
+
+    async def test_failed_start_leaves_the_retry_running(self, client, auth_headers, rig, retry) -> None:
+        rig.up_result = (1, "", "error")
+        resp = await client.post("/v1/wireguard/start?tunnel=wg0", headers=auth_headers)
+        assert resp.status == 500
+        assert wg_supervisor._retries["wg0"] is retry and not retry.task.done()
+
+    async def test_stop_ends_the_retry(self, client, auth_headers, rig, retry) -> None:
+        """Nothing is up, but "stop" must still mean: do not come up later."""
+        resp = await client.post("/v1/wireguard/stop?tunnel=wg0", headers=auth_headers)
+        assert resp.status == 200
+        assert (await resp.json())["status"] == "stopped"
+        assert "wg0" not in wg_supervisor._retries
+        resp = await client.post("/v1/wireguard/stop?tunnel=wg0", headers=auth_headers)
+        assert resp.status == 409
+
+    async def test_start_waits_for_an_attempt_in_progress(self, client, auth_headers, rig, retry) -> None:
+        await retry.lock.acquire()
+        req = asyncio.create_task(client.post("/v1/wireguard/start?tunnel=wg0", headers=auth_headers))
+        await asyncio.sleep(0.05)
+        assert not req.done() and rig.calls == []
+        rig.up = True  # the attempt succeeded
+        retry.lock.release()
+        assert (await req).status == 409
+
+    async def test_timed_out_start_removes_the_interface(self, client, auth_headers, rig) -> None:
+        rig.up_result = web.HTTPGatewayTimeout(text="Command timed out after 30s")
+        resp = await client.post("/v1/wireguard/start?tunnel=wg0", headers=auth_headers)
+        assert resp.status == 504
+        assert not rig.up
+        assert rig.calls[-1] == ("wg-quick", "down", "wg0")
+
+    async def test_start_error_never_echoes_a_key(self, client, auth_headers, rig) -> None:
+        key = "aB3" * 14 + "="
+        rig.up_result = (1, "", f"Key is not the correct length or format: `{key}'")
+        resp = await client.post("/v1/wireguard/start?tunnel=wg0", headers=auth_headers)
+        assert resp.status == 500
+        assert key not in await resp.text()
+
+
 class TestGetStatus:
     async def test_status_active(self, client, auth_headers) -> None:
         # `wg show <tunnel> dump`: interface row then one peer row.
@@ -471,6 +565,7 @@ class TestGetStatus:
         assert resp.status == 200
         body = await resp.json()
         assert body["state"] == "inactive"
+        assert body["startup_retry"] == {"running": False}
 
 
 # Already in normalized form (no inter-section blank line) so it round-trips

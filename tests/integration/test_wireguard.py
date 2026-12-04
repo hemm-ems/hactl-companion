@@ -410,6 +410,58 @@ class TestWireGuardFlow:
         result = _ha_api_through_tunnel()
         assert result.returncode != 0, f"forward_ha=false but HA reachable: {result.stdout}"
 
+    def test_15c_dns_down_at_startup_recovers_without_restart(
+        self, client_conf: str, auth_headers: dict[str, str]
+    ) -> None:
+        """The add-on starts while DNS is down; the tunnel comes up once DNS is back (#160).
+
+        Nothing but DNS changes between the two halves: no REST call, no restart.
+        """
+        host = "late-dns.invalid"
+        conf = re.sub(r"Endpoint = \S+", f"Endpoint = {host}:51820", client_conf)
+        _write_options({"vpn": {"enabled": True, "tunnel": "wg0", "config": conf}})
+        url = _recreate_companion()
+
+        def _status() -> dict[str, object]:
+            r = requests.get(f"{url}/v1/wireguard/status?tunnel=wg0", headers=auth_headers, timeout=10)
+            assert r.status_code == 200
+            assert_conforms("GET", "/v1/wireguard/status", r.json())
+            return r.json()
+
+        down = _status()
+        assert down["state"] == "inactive"
+        retry = down["startup_retry"]
+        assert retry["running"] is True
+        assert host in retry["last_error"]
+
+        # DNS comes back: the name now resolves to the real server.
+        subprocess.run(
+            [
+                "docker",
+                "exec",
+                "companion-wg",
+                "sh",
+                "-c",
+                f"echo \"$(getent hosts wg-server | cut -d' ' -f1) {host}\" >> /etc/hosts",
+            ],
+            check=True,
+            timeout=10,
+        )
+        # Backoff 5 s, 10 s, 30 s, plus slow lookups: well inside 75 s. Wait for the
+        # forward, not for "active": the interface is there first, and the forward
+        # asks the Supervisor for HA's port before it listens (5 s in this rig,
+        # which has none).
+        deadline = time.monotonic() + 75
+        while True:
+            up = _status()
+            if up["state"] == "active" and up["ha_forward"]["running"]:
+                break
+            assert time.monotonic() < deadline, f"tunnel never came up after DNS returned: {up}"
+            time.sleep(1)
+        assert up["monitor"]["running"] is True, "dyndns monitor missing after a late start"
+        ha = _ha_api_through_tunnel()
+        assert ha.returncode == 0, f"HA not reachable through the late tunnel: {ha.stderr}"
+
 
 # ---------------------------------------------------------------------------
 # Dyndns: pre-flight check and live re-resolution monitor
@@ -491,7 +543,9 @@ class TestDyndns:
             )
 
         def _poison() -> None:
-            _write_hosts(orig_hosts.replace(real_ip, bad_ip))
+            # Docker's own DNS answers for wg-server, so the name needs an entry of its
+            # own; the replace covers a name an earlier test mapped to the real server.
+            _write_hosts(orig_hosts.replace(real_ip, bad_ip) + f"{bad_ip} wg-server\n")
 
         def _restore() -> None:
             _write_hosts(orig_hosts)

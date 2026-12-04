@@ -54,3 +54,23 @@ def test_dropped_lines_absent_and_registers_startup(caplog) -> None:
     # Startup tasks registered with the reconcile result's tunnel.
     reg.assert_called_once()
     assert reg.call_args.args[1] == "wg0"
+
+
+def test_pending_startup_is_registered_for_retry() -> None:
+    """hactl-companion#160: a start that failed on the network is not dropped."""
+    opts = wg_supervisor.VPNOptions(enabled=True, tunnel="wg0", config="")
+    pending = wg_supervisor.StartupPending(opts, "DNS resolution failed")
+
+    async def fake_reconcile(opts, **kwargs):
+        return pending
+
+    with (
+        _patched(fake_reconcile) as (reg, run_app),
+        patch("companion.__main__.wg_supervisor.register_startup_retry") as retry,
+    ):
+        __main__.main(["--port", "9100"])
+
+    reg.assert_not_called()
+    retry.assert_called_once()
+    assert retry.call_args.args[1] is pending
+    run_app.assert_called_once()

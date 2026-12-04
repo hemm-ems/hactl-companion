@@ -355,6 +355,33 @@ async def _run_wg_cmd(*args: str, timeout: int = 30) -> tuple[int, str, str]:
     return proc.returncode or 0, stdout, stderr
 
 
+def quick_error(stderr: str) -> str:
+    """What went wrong in a ``wg-quick`` run, without its command echo or any key.
+
+    ``wg`` quotes a malformed key in full ("Key is not the correct length or
+    format: `…'"), and this text ends up in the log and in API responses.
+    """
+    lines = [line.strip() for line in stderr.splitlines()]
+    text = "; ".join(line for line in lines if line and not line.startswith("[#]"))
+    return _KEY_MATERIAL_RE.sub("<redacted>", text)
+
+
+async def discard_half_started(tunnel: str) -> None:
+    """Remove the interface a timed-out ``wg-quick up`` left behind. Never raises.
+
+    ``wg-quick`` undoes its own failures, but not a SIGKILL: when DNS dies after
+    the pre-flight, ``wg addconf`` retries the lookup past our timeout, and the
+    killed run leaves an interface without address or endpoint. Every later
+    check would take that for a running tunnel.
+    """
+    try:
+        rc, _, stderr = await _run_wg_cmd("wg-quick", "down", tunnel)
+    except web.HTTPException as exc:
+        rc, stderr = -1, exc.text or ""
+    if rc != 0:
+        logger.warning("could not remove half-started tunnel %s: %s", tunnel, quick_error(stderr))
+
+
 async def _is_interface_up(tunnel: str) -> bool:
     """Check if a WireGuard interface is currently active."""
     rc, _, _ = await _run_wg_cmd("wg", "show", tunnel)
