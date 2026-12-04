@@ -82,7 +82,9 @@ def main(argv: list[str] | None = None) -> None:
     app = create_app(config_base_path)
     # Post-up WG work (dyndns monitor + connection confirmation) must run in the
     # server's event loop, not reconcile's throwaway one — see wg_supervisor.
-    if reconciled is not None:
+    if isinstance(reconciled, wg_supervisor.StartupPending):
+        wg_supervisor.register_startup_retry(app, reconciled)
+    elif reconciled is not None:
         wg_supervisor.register_startup_tasks(
             app, reconciled.tunnel, reconciled.conf_text, forward_ha=reconciled.forward_ha
         )

@@ -410,6 +410,54 @@ class TestWireGuardFlow:
         result = _ha_api_through_tunnel()
         assert result.returncode != 0, f"forward_ha=false but HA reachable: {result.stdout}"
 
+    def test_15c_dns_down_at_startup_recovers_without_restart(
+        self, client_conf: str, auth_headers: dict[str, str]
+    ) -> None:
+        """The add-on starts while DNS is down; the tunnel comes up once DNS is back (#160).
+
+        Nothing but DNS changes between the two halves: no REST call, no restart.
+        """
+        host = "late-dns.invalid"
+        conf = re.sub(r"Endpoint = \S+", f"Endpoint = {host}:51820", client_conf)
+        _write_options({"vpn": {"enabled": True, "tunnel": "wg0", "config": conf}})
+        url = _recreate_companion()
+
+        def _status() -> dict[str, object]:
+            r = requests.get(f"{url}/v1/wireguard/status?tunnel=wg0", headers=auth_headers, timeout=10)
+            assert r.status_code == 200
+            assert_conforms("GET", "/v1/wireguard/status", r.json())
+            return r.json()
+
+        down = _status()
+        assert down["state"] == "inactive"
+        retry = down["startup_retry"]
+        assert retry["running"] is True
+        assert host in retry["last_error"]
+
+        # DNS comes back: the name now resolves to the real server.
+        subprocess.run(
+            [
+                "docker",
+                "exec",
+                "companion-wg",
+                "sh",
+                "-c",
+                f"echo \"$(getent hosts wg-server | cut -d' ' -f1) {host}\" >> /etc/hosts",
+            ],
+            check=True,
+            timeout=10,
+        )
+        # Backoff 5 s, 10 s, 30 s, plus slow lookups: well inside 75 s.
+        deadline = time.monotonic() + 75
+        while time.monotonic() < deadline and _status()["state"] != "active":
+            time.sleep(1)
+        time.sleep(3)  # handshake + forward
+        up = _status()
+        assert up["state"] == "active", f"tunnel never came up after DNS returned: {up}"
+        assert up["monitor"]["running"] is True, "dyndns monitor missing after a late start"
+        ha = _ha_api_through_tunnel()
+        assert ha.returncode == 0, f"HA not reachable through the late tunnel: {ha.stderr}"
+
 
 # ---------------------------------------------------------------------------
 # Dyndns: pre-flight check and live re-resolution monitor

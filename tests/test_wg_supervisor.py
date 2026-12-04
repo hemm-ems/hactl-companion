@@ -11,8 +11,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from aiohttp import web
 
-from companion import wg_supervisor
-from companion.wg_supervisor import VPNOptions, load_options, reconcile
+from companion import wg, wg_monitor, wg_supervisor
+from companion.wg_supervisor import ReconcileResult, StartupPending, VPNOptions, load_options, reconcile
 
 # Normalized form (no inter-section blank line) so it round-trips byte-for-byte
 # through save_config's config normalizer.
@@ -180,7 +180,9 @@ class TestReconcileEnabled:
             ),
             caplog.at_level("WARNING", logger=wg_supervisor.logger.name),
         ):
-            await reconcile(opts, fallback_dir=fallback_dir)
+            result = await reconcile(opts, fallback_dir=fallback_dir)
+        assert isinstance(result, StartupPending)
+        assert "home.example.com" in result.error
         # wg-quick must NOT be called
         assert not any("wg-quick" in str(c.args) for c in run_cmd.call_args_list)
         assert any("DNS resolution failed" in rec.message for rec in caplog.records)
@@ -402,3 +404,186 @@ class TestRegisterStartupTasks:
             with contextlib.suppress(asyncio.CancelledError):
                 await app["_wg_watch"]
             assert app["_wg_watch"].cancelled() or app["_wg_watch"].done()
+
+
+class _Rig:
+    """A fake wg-quick + resolver: what the startup paths can see of the world."""
+
+    def __init__(self) -> None:
+        self.dns = False
+        self.up_result: tuple[int, str, str] | Exception = (0, "", "")
+        self.up = False
+        self.calls: list[tuple[str, ...]] = []
+
+    async def is_up(self, tunnel: str) -> bool:
+        return self.up
+
+    async def resolve(self, conf_text: str) -> list[str]:
+        return [] if self.dns else [p.hostname for p in wg._parse_hostname_peers(conf_text)]
+
+    async def run(self, *args: str, timeout: int = 30) -> tuple[int, str, str]:
+        self.calls.append(args)
+        if args[:2] == ("wg-quick", "up"):
+            if isinstance(self.up_result, Exception):
+                self.up = True  # the killed run leaves its interface behind
+                raise self.up_result
+            self.up = self.up_result[0] == 0
+            return self.up_result
+        if args[:2] == ("wg-quick", "down"):
+            self.up = False
+        return (0, "", "")
+
+    def ups(self) -> int:
+        return sum(1 for c in self.calls if c[:2] == ("wg-quick", "up"))
+
+
+@pytest.fixture
+def rig(wg_conf_dir: Path, fallback_dir: Path, monkeypatch: pytest.MonkeyPatch) -> _Rig:
+    r = _Rig()
+    monkeypatch.setattr(wg, "_is_interface_up", r.is_up)
+    monkeypatch.setattr(wg, "_run_wg_cmd", r.run)
+    monkeypatch.setattr(wg, "_resolve_endpoint_hostnames", r.resolve)
+    monkeypatch.setattr(wg_supervisor, "_FALLBACK_DIR", fallback_dir)
+    monkeypatch.setattr(wg_supervisor, "_watch_connection", AsyncMock())
+    monkeypatch.setattr(wg_supervisor, "_retries", {})
+    monkeypatch.setattr(wg_monitor, "_BACKOFF", (0.01,))
+    return r
+
+
+@contextlib.asynccontextmanager
+async def _serving(pending: StartupPending):
+    """The app's startup and cleanup around a body, as the server runs them."""
+    app = web.Application()
+    wg_supervisor.register_startup_retry(app, pending)
+    with (
+        patch("companion.wg_supervisor.wg_monitor.start_monitor") as monitor,
+        patch("companion.wg_supervisor.ha_forward.start", AsyncMock()) as forward,
+    ):
+        for handler in app.on_startup:
+            await handler(app)
+        try:
+            yield monitor, forward
+        finally:
+            for handler in app.on_cleanup:
+                await handler(app)
+
+
+async def _until(cond) -> None:
+    async with asyncio.timeout(5):
+        while not cond():
+            await asyncio.sleep(0.005)
+
+
+@pytest.mark.asyncio
+class TestStartupRetry:
+    """hactl-companion#160: a start that failed on the network is repeated."""
+
+    async def _pending(self, config: str = _HOSTNAME_CONF, *, forward_ha: bool = True) -> StartupPending:
+        opts = VPNOptions(enabled=True, tunnel="wg0", config=config, forward_ha=forward_ha)
+        result = await reconcile(opts, fallback_dir=wg_supervisor._FALLBACK_DIR)
+        assert isinstance(result, StartupPending)
+        return result
+
+    async def test_dns_back_brings_the_tunnel_up(self, rig: _Rig) -> None:
+        async with _serving(await self._pending()) as (monitor, forward):
+            await _until(lambda: wg_supervisor.retry_status("wg0").get("attempt", 0) >= 4)
+            assert "home.example.com" in str(wg_supervisor.retry_status("wg0")["last_error"])
+            assert rig.ups() == 0
+            rig.dns = True
+            await _until(lambda: not wg_supervisor.retry_status("wg0")["running"])
+            assert rig.up and rig.ups() == 1
+            monitor.assert_called_once_with("wg0", _HOSTNAME_CONF)
+            forward.assert_awaited_once_with("wg0", _HOSTNAME_CONF)
+
+    async def test_wg_quick_failure_is_retried(self, rig: _Rig) -> None:
+        rig.dns = True
+        rig.up_result = (1, "", "[#] ip link add dev wg0 type wireguard\nRTNETLINK answers: Busy\n")
+        pending = await self._pending()
+        assert pending.error == "wg-quick up wg0 failed (rc=1): RTNETLINK answers: Busy"
+        async with _serving(pending) as (monitor, _):
+            await _until(lambda: rig.ups() >= 3)
+            rig.up_result = (0, "", "")
+            await _until(lambda: not wg_supervisor.retry_status("wg0")["running"])
+            assert rig.up
+            monitor.assert_called_once()
+
+    async def test_timed_out_start_is_not_taken_for_a_tunnel(self, rig: _Rig) -> None:
+        """A killed wg-quick leaves an interface; the next attempt must start over."""
+        rig.dns = True
+        rig.up_result = web.HTTPGatewayTimeout(text="Command timed out after 30s")
+        pending = await self._pending()
+        assert "timed out" in pending.error
+        assert not rig.up, "the half-started interface is still there"
+
+    async def test_retry_starts_the_config_pushed_meanwhile(self, rig: _Rig, fallback_dir: Path) -> None:
+        pending = await self._pending()
+        pushed = _HOSTNAME_CONF.replace("home.example.com", "new.example.com")
+        wg.save_config("wg0", pushed, persist_dir=fallback_dir)
+        async with _serving(pending) as (monitor, _):
+            await _until(lambda: "new.example.com" in str(wg_supervisor.retry_status("wg0")["last_error"]))
+            rig.dns = True
+            await _until(lambda: not wg_supervisor.retry_status("wg0")["running"])
+            monitor.assert_called_once_with("wg0", pushed)
+        assert (fallback_dir / "wg0.conf").read_text() == pushed
+
+    async def test_unsaved_options_config_survives_to_the_retry(
+        self, rig: _Rig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        with patch("companion.wg_supervisor.wg.save_config", side_effect=OSError("disk full")):
+            pending = await self._pending()
+        assert pending.opts.config == _HOSTNAME_CONF
+        rig.dns = True
+        async with _serving(pending) as (monitor, _):
+            await _until(lambda: not wg_supervisor.retry_status("wg0")["running"])
+            monitor.assert_called_once_with("wg0", _HOSTNAME_CONF)
+
+    async def test_forward_off_stays_off(self, rig: _Rig) -> None:
+        pending = await self._pending(forward_ha=False)
+        rig.dns = True
+        async with _serving(pending) as (monitor, forward):
+            await _until(lambda: not wg_supervisor.retry_status("wg0")["running"])
+            monitor.assert_called_once()
+            forward.assert_not_awaited()
+
+    async def test_config_gone_ends_the_retry(self, rig: _Rig, fallback_dir: Path) -> None:
+        pending = await self._pending()
+        (fallback_dir / "wg0.conf").unlink()
+        async with _serving(pending) as (monitor, _):
+            await _until(lambda: not wg_supervisor.retry_status("wg0")["running"])
+            monitor.assert_not_called()
+
+    async def test_cleanup_stops_the_retry(self, rig: _Rig) -> None:
+        async with _serving(await self._pending()):
+            task = wg_supervisor._retries["wg0"].task
+            assert task is not None
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        assert task.cancelled()
+        assert wg_supervisor.retry_status("wg0") == {"running": False}
+
+    async def test_status_counts_down(self, rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(wg_monitor, "_BACKOFF", (60,))
+        async with _serving(await self._pending()):
+            await _until(lambda: wg_supervisor.retry_status("wg0").get("next_retry_secs") is not None)
+            st = wg_supervisor.retry_status("wg0")
+        assert st["attempt"] == 1
+        assert 55 <= int(str(st["next_retry_secs"])) <= 60
+
+    @pytest.mark.parametrize("config", ["", "garbage"])
+    async def test_permanent_failures_are_final(self, rig: _Rig, config: str) -> None:
+        opts = VPNOptions(enabled=True, tunnel="wg0", config=config)
+        assert await reconcile(opts, fallback_dir=wg_supervisor._FALLBACK_DIR) is None
+
+    async def test_up_at_once_needs_no_retry(self, rig: _Rig) -> None:
+        rig.dns = True
+        opts = VPNOptions(enabled=True, tunnel="wg0", config=_HOSTNAME_CONF)
+        result = await reconcile(opts, fallback_dir=wg_supervisor._FALLBACK_DIR)
+        assert isinstance(result, ReconcileResult)
+
+
+def test_quick_error_drops_command_echo_and_keys() -> None:
+    key = "aB3" * 14 + "="
+    text = wg.quick_error(
+        f"[#] ip link add dev wg0\nKey is not the correct length or format: `{key}'\n[#] ip link delete\n"
+    )
+    assert text == "Key is not the correct length or format: `<redacted>'"

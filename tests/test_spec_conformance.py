@@ -43,7 +43,7 @@ import jsonschema
 import pytest
 from aiohttp.test_utils import TestClient
 
-from companion import core_api, logbuffer, surgical, trash, wg, wg_monitor
+from companion import core_api, logbuffer, surgical, trash, wg, wg_monitor, wg_supervisor
 from companion.backups import BACKUP_DIRNAME
 from companion.openapi import ENDPOINT_META
 from companion.routes import (
@@ -442,6 +442,18 @@ def _seed_wg_status(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         last_error="temporary failure in name resolution",
     )
     monkeypatch.setitem(wg_monitor._monitors, "wg0", state)
+
+
+def _seed_wg_startup_retry(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tunnel down, and its startup still being retried (injected, like the monitor above)."""
+    _wg_dirs(config_dir, monkeypatch)
+    monkeypatch.setattr(wireguard, "_is_interface_up", _iface_up(False))
+    state = wg_supervisor._RetryState(
+        last_error="DNS resolution failed for endpoint(s): vpn.example.com",
+        attempt=3,
+        next_retry_ts=time.time() + 30,
+    )
+    monkeypatch.setitem(wg_supervisor._retries, "wg0", state)
 
 
 def _reload_fails(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -894,6 +906,12 @@ RESPONSE_PROBES: dict[tuple[str, str], tuple[Probe, ...]] = {
     ("POST", "/v1/wireguard/stop"): (Probe("/v1/wireguard/stop?tunnel=wg0", setup=_seed_wg_stop),),
     ("GET", "/v1/wireguard/status"): (
         Probe("/v1/wireguard/status?tunnel=wg0", label="active", setup=_seed_wg_status, expect={"state": "active"}),
+        Probe(
+            "/v1/wireguard/status?tunnel=wg0",
+            label="startup-retry",
+            setup=_seed_wg_startup_retry,
+            expect={"state": "inactive"},
+        ),
     ),
 }
 

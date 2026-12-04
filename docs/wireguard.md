@@ -89,6 +89,13 @@ or for the disabled path:
 vpn.enabled=false; bringing tunnel wg0 down
 ```
 
+If the network is not there yet, the add-on keeps trying (see [Surviving a reboot](#surviving-a-reboot)):
+
+```
+DNS resolution failed for endpoint(s): vpn.example.com; tunnel not started
+wg wg0: next start attempt in 5s
+```
+
 You can also query `GET /v1/wireguard/status?tunnel=wg0` (see below) for live state.
 
 ## API Endpoints
@@ -139,6 +146,7 @@ Start (bring up) the tunnel.
 
 - Returns `200 {"status": "started", "tunnel": "wg0"}`
 - Returns `409` if already running
+- Ends the add-on's own startup retries if it succeeds; if it fails they go on
 
 ### `POST /v1/wireguard/stop?tunnel=wg0`
 
@@ -146,6 +154,7 @@ Stop (bring down) the tunnel.
 
 - Returns `200 {"status": "stopped", "tunnel": "wg0"}`
 - Returns `409` if not running
+- While the add-on is still retrying the startup: ends the retries and returns `200`
 
 ### `GET /v1/wireguard/status?tunnel=wg0`
 
@@ -192,7 +201,22 @@ hostname-endpoint peer is being watched). When `healthy` is `false` the monitor 
 in its backoff loop: `attempt` and `next_retry_secs` show progress and `last_error`
 the most recent failure.
 
-When **inactive**: `{"tunnel": "wg0", "state": "inactive"}`
+When **inactive**:
+```json
+{
+  "tunnel": "wg0",
+  "state": "inactive",
+  "startup_retry": {
+    "running": true,
+    "attempt": 3,
+    "next_retry_secs": 24,
+    "last_error": "DNS resolution failed for endpoint(s): vpn.example.com"
+  }
+}
+```
+
+`startup_retry` says whether the add-on is still trying to bring the tunnel up by itself;
+`{"running": false}` means it is not. `next_retry_secs` is `null` while an attempt runs.
 
 ## Quick Start (curl)
 
@@ -248,7 +272,14 @@ hactl setup --url http://<tunnel-address>:8123   # https:// if HA serves TLS
 
 There's no separate auto-start switch. Set `vpn.enabled: true` in the add-on
 Configuration tab: the add-on reconciles the tunnel up on every (re)start, so after a
-host reboot the tunnel comes back as soon as the add-on starts. Transient
+host reboot the tunnel comes back as soon as the add-on starts.
+
+If that start fails because DNS is not available yet or `wg-quick up` fails, the add-on
+repeats it in the background with the monitor's backoff (5 s → 10 s → 30 s → 60 s → … up to
+1 h) and never gives up. Once the tunnel is up, the endpoint monitor and the HA forward start
+as usual. A missing or refused config is final: fix it and restart the add-on.
+
+Transient
 `POST /v1/wireguard/start|stop` calls (and `hactl companion wireguard up|down`) only
 affect the live interface — they do not change the persisted `enabled` option.
 
@@ -267,7 +298,7 @@ HTTP 502 Bad Gateway
 DNS resolution failed for endpoint(s): vpn.example.com
 ```
 
-This catches typos and DNS outages at startup rather than letting the tunnel come up silently broken.
+This catches typos and DNS outages at startup rather than letting the tunnel come up silently broken. `POST /v1/wireguard/start` reports the failure and leaves it there; the start the add-on does by itself is [retried](#surviving-a-reboot).
 
 **2. Live re-resolution monitor**
 
@@ -291,19 +322,19 @@ After a successful start, the add-on runs a background monitor for every peer wh
 
 ### Unit Tests
 ```bash
-uv run pytest tests/test_wireguard.py tests/test_wg_dns.py tests/test_wg_monitor.py -v
+uv run pytest tests/test_wireguard.py tests/test_wg_dns.py tests/test_wg_monitor.py tests/test_wg_supervisor.py -v
 ```
-226 tests covering: validation, config parsing (raw + JSON), `wg show` output parsing, start/stop/status with mocked subprocess, auth enforcement, command injection prevention, DNS pre-flight check, hostname peer parsing, monitor liveness/backoff/reconnect logic.
+161 tests covering: validation, config parsing (raw + JSON), `wg show` output parsing, start/stop/status with mocked subprocess, auth enforcement, command injection prevention, DNS pre-flight check, hostname peer parsing, monitor liveness/backoff/reconnect logic, startup reconcile and its retries.
 
 ### Integration Tests
 ```bash
 make test-wg
 ```
-16 end-to-end tests using two Docker containers:
+23 end-to-end tests using two Docker containers:
 - **wg-server**: Alpine with WireGuard, generates keypairs, runs as VPN server on `10.13.13.1`
 - **companion-wg**: Full companion image with WireGuard tools, acts as VPN client on `10.13.13.2`
 
-Tests verify: config push (raw + JSON) → tunnel start → status active with peer handshake → HA (a stand-in, `fake-ha`, aliased `homeassistant`) reachable from the server peer at `10.13.13.2:8123` over HTTP and WebSocket → actual ping through tunnel → stop → status inactive → ping and HA fail → auth enforcement → declarative reconcile across container recreate from the whole YAML snippet pasted line-break-free → `forward_ha: false` listens nowhere → DNS pre-flight 502 for unresolvable hostname → monitor re-resolve after dyndns IP change (~42 s wait).
+Tests verify: config push (raw + JSON) → tunnel start → status active with peer handshake → HA (a stand-in, `fake-ha`, aliased `homeassistant`) reachable from the server peer at `10.13.13.2:8123` over HTTP and WebSocket → actual ping through tunnel → stop → status inactive → ping and HA fail → auth enforcement → declarative reconcile across container recreate from the whole YAML snippet pasted line-break-free → `forward_ha: false` listens nowhere → an add-on start with DNS down recovers without a restart once DNS is back → DNS pre-flight 502 for unresolvable hostname → monitor re-resolve after dyndns IP change (~42 s wait).
 
 Works on **Windows** (Docker Desktop) and **GitHub Actions** (Ubuntu, `ubuntu-latest`).
 

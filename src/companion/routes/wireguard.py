@@ -17,7 +17,9 @@ from companion.wg import (
     _run_wg_cmd,
     _runtime_path,
     _validate_tunnel,
+    discard_half_started,
     materialize,
+    quick_error,
     save_config,
 )
 
@@ -66,6 +68,11 @@ async def post_start(request: web.Request) -> web.Response:
     """POST /v1/wireguard/start — bring up a WireGuard tunnel."""
     tunnel = _validate_tunnel(request.query.get("tunnel", "wg0"))
 
+    async with wg_supervisor.exclusive(tunnel):
+        return await _start(tunnel)
+
+
+async def _start(tunnel: str) -> web.Response:
     if await _is_interface_up(tunnel):
         raise web.HTTPConflict(text=f"Tunnel {tunnel} is already active")
 
@@ -80,11 +87,17 @@ async def post_start(request: web.Request) -> web.Response:
         logger.error("DNS resolution failed for endpoint(s): %s", ", ".join(failed))
         raise web.HTTPBadGateway(text=f"DNS resolution failed for endpoint(s): {', '.join(failed)}")
 
-    rc, _, stderr = await _run_wg_cmd("wg-quick", "up", tunnel)
+    try:
+        rc, _, stderr = await _run_wg_cmd("wg-quick", "up", tunnel)
+    except web.HTTPGatewayTimeout:
+        await discard_half_started(tunnel)
+        raise
     if rc != 0:
-        logger.error("wg-quick up %s failed (rc=%s): %s", tunnel, rc, stderr.strip())
-        raise web.HTTPInternalServerError(text=f"Failed to start tunnel: {stderr.strip()}")
+        error = quick_error(stderr)
+        logger.error("wg-quick up %s failed (rc=%s): %s", tunnel, rc, error)
+        raise web.HTTPInternalServerError(text=f"Failed to start tunnel: {error}")
 
+    wg_supervisor.cancel_retry(tunnel)
     wg_monitor.start_monitor(tunnel, conf_text)
     logger.info("WireGuard tunnel %s started", tunnel)
     # Same switch as the startup path: no options file (dev stack) means the
@@ -99,7 +112,16 @@ async def post_stop(request: web.Request) -> web.Response:
     """POST /v1/wireguard/stop — bring down a WireGuard tunnel."""
     tunnel = _validate_tunnel(request.query.get("tunnel", "wg0"))
 
+    async with wg_supervisor.exclusive(tunnel):
+        return await _stop(tunnel)
+
+
+async def _stop(tunnel: str) -> web.Response:
+    retry_cancelled = wg_supervisor.cancel_retry(tunnel)
     if not await _is_interface_up(tunnel):
+        if retry_cancelled:
+            logger.info("WireGuard tunnel %s: startup retries stopped", tunnel)
+            return web.json_response({"status": "stopped", "tunnel": tunnel})
         raise web.HTTPConflict(text=f"Tunnel {tunnel} is not active")
 
     wg_monitor.stop_monitor(tunnel)
@@ -113,16 +135,20 @@ async def post_stop(request: web.Request) -> web.Response:
     return web.json_response({"status": "stopped", "tunnel": tunnel})
 
 
+def _inactive(tunnel: str) -> dict[str, object]:
+    return {"tunnel": tunnel, "state": "inactive", "startup_retry": wg_supervisor.retry_status(tunnel)}
+
+
 async def get_status(request: web.Request) -> web.Response:
     """GET /v1/wireguard/status — get tunnel status."""
     tunnel = _validate_tunnel(request.query.get("tunnel", "wg0"))
 
     if not await _is_interface_up(tunnel):
-        return web.json_response({"tunnel": tunnel, "state": "inactive"})
+        return web.json_response(_inactive(tunnel))
 
     rc, stdout, _ = await _run_wg_cmd("wg", "show", tunnel, "dump")
     if rc != 0:
-        return web.json_response({"tunnel": tunnel, "state": "inactive"})
+        return web.json_response(_inactive(tunnel))
 
     parsed = _parse_wg_dump(stdout)
     return web.json_response(

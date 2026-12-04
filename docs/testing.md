@@ -69,7 +69,7 @@ Beyond the derived modules above, by concern:
 | Routes & CRUD | `test_automations` `test_scripts` `test_templates` `test_helpers` `test_config` `test_config_write` `test_ha` `test_health` `test_status` `test_root` `test_logs` | 146 |
 | Helper storage & wiring | `test_helpers_storage` `test_helpers_wiring` `test_wiring_route` | 55 |
 | Surgical writes | `test_surgical` `test_refscan_splice` | 35 |
-| WireGuard | `test_wireguard` `test_wg_dns` `test_wg_monitor` `test_wg_supervisor` | 112 |
+| WireGuard | `test_wireguard` `test_wg_dns` `test_wg_monitor` `test_wg_supervisor` | 161 |
 | Reference scanning | `test_refscan` `test_refscan_routes` `test_refscan_skipped` `test_refgrep` `test_related` | 121 |
 | Plumbing | `test_resolver` `test_core_api` `test_cli` `test_reload_error` `test_backups` `test_main` | 58 |
 | Security | `test_auth` `test_pathguard` `test_paths` | 22 |
@@ -227,7 +227,7 @@ make fmt         # auto-format
 make spec        # regenerate the OpenAPI spec from code
 
 make test-int    # 64 integration tests, HA Core + companion
-make test-wg     # 17 WireGuard tests, real tunnel
+make test-wg     # 23 WireGuard tests, real tunnel
 make clean       # tear down both compose stacks
 ```
 

@@ -68,6 +68,9 @@ After a restart the log shows where HA can be reached, e.g.
 > you use the `trusted_networks` auth provider, a tunnel client could claim a trusted
 > address via `X-Forwarded-For`. In that setup, set `vpn.forward_ha: false`.
 
+If the network or DNS is not available when the add-on starts, it keeps trying to bring the
+tunnel up (after 5 s, then less often, at least once an hour) until it works.
+
 Restart the add-on after changing the config. See `docs/wireguard.md` for the full feature manual, including the REST API for multi-tunnel or scripted setups.
 
 ## Security

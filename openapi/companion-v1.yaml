@@ -3245,6 +3245,27 @@ paths:
                       last_error:
                         type: string
                         nullable: true
+                  startup_retry:
+                    type: object
+                    description: 'Only when `state` is `inactive`: whether the add-on
+                      is still trying to start this tunnel. With `vpn.enabled` on,
+                      a start that failed on DNS or in `wg-quick up` is repeated with
+                      backoff (5 s up to 1 h) until it works. `{"running": false}`
+                      alone when nothing is being retried.'
+                    properties:
+                      running:
+                        type: boolean
+                      attempt:
+                        type: integer
+                        description: Attempts made so far, the one at add-on 
+                          start included.
+                      next_retry_secs:
+                        type: integer
+                        nullable: true
+                        description: Seconds until the next attempt; null while 
+                          one is running.
+                      last_error:
+                        type: string
         4XX:
           $ref: '#/components/responses/Error'
         5XX:
