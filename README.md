@@ -129,3 +129,5 @@ sides test against.
 ## License
 
 [MIT](LICENSE)
+
+Built by [Jan Kipping · kipp.ing](https://kipp.ing)
