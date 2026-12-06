@@ -2,9 +2,14 @@ openapi: 3.0.3
 info:
   title: hactl-companion API
   version: 2026.12.0
-  description: YAML file access API for Home Assistant. Provides structured CRUD
-    for templates, scripts, and automations, plus raw config file read/write 
-    with !include resolution.
+  description: "YAML file access API for Home Assistant. Provides structured CRUD
+    for templates, scripts, and automations, plus raw config file read/write with
+    !include resolution.\n\nThe API is additive-only: a released route, query parameter
+    or response field is never removed, renamed or retyped, and a parameter's default
+    never changes meaning. A query parameter an operation does not declare is refused
+    with 400, naming it and the parameters the operation accepts (D-19). Every error
+    is the JSON envelope below; a config file that is not valid YAML, or whose top
+    level is the wrong type, is 422 on every operation (D-23)."
 servers:
 - url: /
   description: HA Ingress

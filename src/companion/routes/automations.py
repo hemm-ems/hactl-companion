@@ -11,6 +11,7 @@ from aiohttp import web
 from ruamel.yaml import YAML
 
 from companion import core_api
+from companion.config_errors import ConfigShapeError, config_location, parse_config
 from companion.params import parse_bool_param
 from companion.surgical import Edit, read_source, save_entry, write_fields
 from companion.wiring import require_wired_target, wired_target_or_default
@@ -49,11 +50,12 @@ def _load_automations_from(base: str, target: Path) -> tuple[list[Any], Path, st
     if not target.is_file():
         raise web.HTTPNotFound(text=f"File not found: {target.name}")
     source = read_source(base, target)
-    data = yaml.load(StringIO(source))
+    location = config_location(base, target)
+    data = parse_config(yaml, source, location)  # a YAML error is a 422 naming the file (D-23)
     if data is None:
         data = []
     if not isinstance(data, list):
-        raise web.HTTPInternalServerError(text="automations.yaml must be a top-level list")
+        raise ConfigShapeError(location, "list")
     return data, target, source
 
 

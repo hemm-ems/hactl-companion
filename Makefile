@@ -10,10 +10,19 @@ WG_COMPOSE_FILE := docker-compose.wireguard.yaml
 # The exclusions are the files that *document* the rule and so must be free to
 # name the token: this Makefile, AGENTS.md, and docs/testing.md. Everywhere
 # else, naming it means owning an unresolved assumption.
+#
+# Fails closed: git grep exits 0 for a match, 1 for none, and anything else
+# when it could not search (128 outside a git checkout). Only 1 is a pass, so a
+# tree the gate cannot enumerate is never reported clean (hactl-companion #188).
 check-markers:
-	@if git grep -n --untracked "NEEDS ORACLE" -- ':!Makefile' ':!AGENTS.md' ':!docs/testing.md'; then \
+	@git grep -n --untracked "NEEDS ORACLE" -- ':!Makefile' ':!AGENTS.md' ':!docs/testing.md'; \
+	status=$$?; \
+	if [ $$status -eq 0 ]; then \
 	  echo "ERROR: unresolved [NEEDS ORACLE] markers — probe a live HA, then remove them."; \
 	  exit 1; \
+	elif [ $$status -ne 1 ]; then \
+	  echo "ERROR: check-markers could not enumerate the files (git grep exit $$status) — run it in a git checkout."; \
+	  exit 2; \
 	fi
 
 test:

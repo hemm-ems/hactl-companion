@@ -10,9 +10,12 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from aiohttp import web
+from ruamel.yaml.error import YAMLError
 
 from companion import __version__
 from companion.auth import bearer_token_valid, is_trusted_ingress
+from companion.config_errors import ConfigShapeError
+from companion.openapi import ENDPOINT_META
 from companion.routes import (
     automations,
     config,
@@ -31,9 +34,10 @@ from companion.routes import (
     wiring,
 )
 from companion.writelock import WRITE_LOCK, write_lock_middleware
-from companion.yaml_resolver import UnknownIncludeTagError
+from companion.yaml_resolver import CircularIncludeError, ConfigYamlError, UnknownIncludeTagError
 
 logger = logging.getLogger("companion.access")
+error_logger = logging.getLogger("companion.server")
 
 # Paths that do not require authentication
 AUTH_EXEMPT_PATHS: set[str] = {"/v1/health", "/v1/status"}
@@ -89,7 +93,8 @@ async def error_envelope_middleware(
     Handlers raise ``HTTPException(text=...)`` with plain-text bodies while success
     responses are JSON — leaving consumers unable to distinguish error kinds
     programmatically. This wraps any >=400 HTTPException that carries a non-JSON
-    body into one uniform JSON shape, preserving the status code. Sits inside the
+    body into one uniform JSON shape, preserving the status code, and turns any
+    other exception into a 500 in the same shape (D-23). Sits inside the
     access-log middleware, so the returned response is still logged normally.
     """
     try:
@@ -101,14 +106,38 @@ async def error_envelope_middleware(
             {"error": {"code": exc.status, "message": exc.text or exc.reason or ""}},
             status=exc.status,
         )
+    except Exception as exc:
+        # Anything a handler let escape (C-8, D-23): still the envelope, never aiohttp's
+        # text/plain 500. The message names the class only: the text of an arbitrary
+        # exception can carry a path, a token or a line of a config file (and CodeQL
+        # reads it as stack-trace exposure). The traceback goes to the log.
+        error_logger.exception("%s %s: unhandled %s", request.method, request.path, type(exc).__name__)
+        return web.json_response(
+            {
+                "error": {
+                    "code": 500,
+                    "message": f"Internal server error ({type(exc).__name__}); the traceback is in the companion log",
+                }
+            },
+            status=500,
+        )
 
 
 @web.middleware
-async def unsupported_include_middleware(
+async def config_error_middleware(
     request: web.Request,
     handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
 ) -> web.StreamResponse:
-    """Turn an unsupported include directive into a 400, on every route at once.
+    """Answer a config the companion cannot read as config, on every route at once.
+
+    A file that is not valid YAML, includes that form a cycle, or a fixed-shape
+    file of the wrong top-level type is a **422** (D-13, D-23): the request is
+    well-formed and the server's data is the problem, and a 5xx would be retried
+    by hactl for a file that does not parse differently the second time (the
+    retry arithmetic is below). The message is built from the error's fields,
+    never ``str()`` of ruamel's error, which quotes the offending source line.
+
+    Turn an unsupported include directive into a 400, on every route at once.
 
     An include-family tag this build does not implement (:mod:`companion.yaml_resolver`)
     is a deliberate hard failure: whatever the tag names would be silently absent
@@ -139,6 +168,58 @@ async def unsupported_include_middleware(
         return await handler(request)
     except UnknownIncludeTagError as exc:
         raise web.HTTPBadRequest(text=str(exc)) from exc
+    except ConfigShapeError as exc:
+        raise web.HTTPUnprocessableEntity(text=str(exc)) from exc
+    except YAMLError as exc:
+        # A loader that knows its file raises ConfigYamlError naming it; one that
+        # does not still answers 422, with the position and without the source line.
+        err = exc if isinstance(exc, ConfigYamlError) else ConfigYamlError.from_error("a config file", exc)
+        error_logger.warning("%s %s: YAML error", request.method, request.path, exc_info=exc)
+        raise web.HTTPUnprocessableEntity(text=err.describe()) from exc
+    except CircularIncludeError as exc:
+        raise web.HTTPUnprocessableEntity(
+            text=f"Circular include detected: {exc.location} is included again through its own includes"
+        ) from exc
+
+
+def _declared_query_params(meta: dict[str, Any]) -> frozenset[str]:
+    return frozenset(p["name"] for p in meta.get("parameters", []) if p.get("in") == "query")
+
+
+#: Each route's declared query parameters, read from the table that generates the spec (D-19).
+DECLARED_QUERY_PARAMS: dict[tuple[str, str], frozenset[str]] = {
+    key: _declared_query_params(meta) for key, meta in ENDPOINT_META.items()
+}
+
+
+@web.middleware
+async def query_param_middleware(
+    request: web.Request,
+    handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+) -> web.StreamResponse:
+    """Refuse a query parameter the route does not declare, with a 400 (C-7, D-19).
+
+    A route that ignored an unknown parameter gave the caller its default action
+    instead of the one asked for: an older companion answered
+    ``DELETE /v1/config/helper?preview=true`` by deleting. Decided here, from
+    ``ENDPOINT_META``, so a new route inherits it and there is no second list.
+    Runs after auth, so a caller without a token learns nothing about the route.
+    Routes outside the table (``/``, aiohttp's own 404 and 405) are not checked.
+    """
+    resource = request.match_info.route.resource
+    if resource is not None:
+        route = f"{request.method} {resource.canonical}"
+        accepted = DECLARED_QUERY_PARAMS.get((request.method, resource.canonical))
+        if accepted is not None:
+            unknown = sorted(set(request.query) - accepted)
+            if unknown:
+                raise web.HTTPBadRequest(
+                    text=(
+                        f"Unknown query parameter(s) for {route}: {', '.join(unknown)}. "
+                        f"This route accepts: {', '.join(sorted(accepted)) or 'none'}."
+                    )
+                )
+    return await handler(request)
 
 
 @web.middleware
@@ -183,9 +264,10 @@ def create_app(config_base_path: str = "/config") -> web.Application:
             web.normalize_path_middleware(merge_slashes=True, append_slash=False),
             access_log_middleware,
             error_envelope_middleware,
-            unsupported_include_middleware,
+            config_error_middleware,
             auth_middleware,
-            # Innermost: only an authenticated request may queue for the write lock (C-22, D-18).
+            query_param_middleware,
+            # Innermost: only an authenticated request with declared params may queue for the write lock (C-22, D-18).
             write_lock_middleware,
         ]
     )

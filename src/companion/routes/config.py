@@ -15,6 +15,7 @@ from aiohttp import web
 
 from companion import atomicio, blockrm, guarded, trash
 from companion.backups import backup_dir, make_backup
+from companion.config_errors import config_location, parse_config
 from companion.loadgraph import GraphUnreadableError, load_graph
 from companion.params import parse_bool_param
 from companion.pathguard import confine, confine_leaf, is_denied, is_denied_path
@@ -69,16 +70,45 @@ async def get_config_files(request: web.Request) -> web.Response:
     if not base_path.is_dir():
         raise web.HTTPNotFound(text="Config directory not found")
 
+    # D-22: the listing holds exactly the paths GET /v1/config/file would serve. A
+    # symlink is followed only while it resolves inside the config directory and
+    # outside the refused paths (C-3), and a directory already on the current
+    # descent (a loop, a link back to the root) is not entered again.
+    real_base = base_path.resolve()
+    descent: dict[str, frozenset[Path]] = {str(base_path): frozenset({real_base})}
     files: list[str] = []
     for root, dirs, filenames in os.walk(base_path, followlinks=True):
-        # Skip hidden/internal directories
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        rel_root = os.path.relpath(root, base_path)
+        chain = descent.pop(root, frozenset())
+        kept = []
+        for d in sorted(dirs):
+            if d.startswith("."):  # hidden/internal directories
+                continue
+            real = _servable(real_base, os.path.join(rel_root, d))
+            if real is None or real in chain:
+                continue
+            descent[os.path.join(root, d)] = chain | {real}
+            kept.append(d)
+        dirs[:] = kept
         for fname in sorted(filenames):
-            if fname.endswith((".yaml", ".yml")) and not is_denied(fname):
-                rel = os.path.relpath(os.path.join(root, fname), base_path)
+            if not fname.endswith((".yaml", ".yml")) or is_denied(fname):
+                continue
+            rel = os.path.normpath(os.path.join(rel_root, fname))
+            if _servable(real_base, rel) is not None:
                 files.append(rel.replace("\\", "/"))
 
     return web.json_response({"files": sorted(files)})
+
+
+def _servable(real_base: Path, rel: str) -> Path | None:
+    """The resolved path ``rel`` names, when the read route would serve it; else ``None`` (D-22)."""
+    try:
+        target = confine(real_base, rel)
+    except ValueError:
+        return None
+    if is_denied_path(target, real_base):
+        return None
+    return target
 
 
 async def get_config_file(request: web.Request) -> web.Response:
@@ -133,8 +163,8 @@ async def get_config_block(request: web.Request) -> web.Response:
     if not target.is_file():
         raise web.HTTPNotFound(text=f"File not found: {rel_path}")
 
-    with open(target, encoding="utf-8") as f:
-        data = yaml.load(f)
+    # A YAML error is a 422 naming the file (D-23), as on GET /v1/config/file.
+    data = parse_config(yaml, target.read_text(encoding="utf-8"), config_location(base, target))
 
     if data is None:
         raise web.HTTPNotFound(text=f"Block not found: {block_id}")

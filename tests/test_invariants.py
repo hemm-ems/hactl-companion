@@ -89,6 +89,88 @@ async def test_spoofed_ingress_header_rejected(client: TestClient, method: str, 
     assert resp.status == 401, f"{method} {path} answered {resp.status} for a spoofed ingress header"
 
 
+#: Each header a proxy-aware rewrite of ``is_trusted_ingress`` might consult for the
+#: "real" client address, naming the trusted proxy as the client.
+_FORWARDED_SPOOFS = {
+    "X-Forwarded-For": "{ip}",
+    "X-Forwarded-For (list)": "{ip}, 127.0.0.1",
+    "Forwarded": "for={ip}",
+    "X-Real-IP": "{ip}",
+}
+
+
+@pytest.mark.parametrize("spoof", sorted(_FORWARDED_SPOOFS))
+@pytest.mark.parametrize(("method", "path"), _params(PROTECTED))
+async def test_forwarded_address_spoof_rejected(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, method: str, path: str, spoof: str
+) -> None:
+    """C-1: the source address is the socket peer, never a forwarding header.
+
+    The test client connects from 127.0.0.1; the trusted proxy is set to an
+    address it is not. A request carrying the ingress header *and* a forwarding
+    header that names the trusted proxy must still be refused: those headers are
+    client-controlled, so honouring one would let any peer authenticate with two
+    headers (review D, CM1: that rewrite of ``is_trusted_ingress`` passed every
+    non-Docker test before this sweep).
+    """
+    trusted = "172.30.32.2"
+    monkeypatch.setenv("INGRESS_PROXY_IPS", trusted)
+    header = spoof.split(" ", 1)[0]
+    headers = {"X-Ingress-Path": "/api/hassio_ingress/abc123", header: _FORWARDED_SPOOFS[spoof].format(ip=trusted)}
+    resp = await client.request(method, _url(path), headers=headers)
+    assert resp.status == 401, f"{method} {path} answered {resp.status} for a spoofed {spoof} header"
+
+
+# ---------------------------------------------------------------------------
+# C-7 / D-19: a query parameter the route does not declare is refused
+# ---------------------------------------------------------------------------
+
+
+def _declared_query(method: str, path: str) -> list[str]:
+    params = ENDPOINT_META[(method, path)].get("parameters", [])
+    return sorted(p["name"] for p in params if p.get("in") == "query")  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize(("method", "path"), _params(ENDPOINT_META))
+async def test_undeclared_query_param_refused(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path, method: str, path: str
+) -> None:
+    """D-19: an unknown key is a 400 naming it and the route's accepted ones, and nothing is touched.
+
+    The accepted list in the message is compared against ``ENDPOINT_META``, so
+    the refusal and the spec cannot disagree. Unauthenticated, the same request
+    is a 401: the check runs after auth (C-1 first).
+    """
+    before = _snapshot(config_dir)
+    url = f"{_url(path)}?bogus_flag=true"
+
+    resp = await client.request(method, url, headers=auth_headers)
+
+    assert resp.status == 400, f"{method} {path} answered {resp.status} for an undeclared query parameter"
+    message = (await resp.json())["error"]["message"]
+    accepted = ", ".join(_declared_query(method, path)) or "none"
+    assert message == (
+        f"Unknown query parameter(s) for {method} {path}: bogus_flag. This route accepts: {accepted}."
+    ), message
+    assert _snapshot(config_dir) == before, f"{method} {path}: a refused request modified files on disk"
+    if path not in AUTH_EXEMPT_PATHS:
+        unauthenticated = await client.request(method, url)
+        assert unauthenticated.status == 401
+
+
+@pytest.mark.parametrize(("method", "path"), _params(ENDPOINT_META))
+async def test_declared_query_params_are_not_refused(
+    client: TestClient, auth_headers: dict[str, str], method: str, path: str
+) -> None:
+    """D-19's other half: every declared key passes the gate (whatever the handler then makes of its value)."""
+    declared = _declared_query(method, path)
+    query = "&".join(f"{name}=x" for name in declared)
+    resp = await client.request(method, f"{_url(path)}?{query}", headers=auth_headers)
+    if resp.status == 400:
+        message = (await resp.json())["error"]["message"]
+        assert not message.startswith("Unknown query parameter"), f"{method} {path}: {message}"
+
+
 # ---------------------------------------------------------------------------
 # C-4 / C-5: write gate — dry-run defaults and backup-before-mutate
 # ---------------------------------------------------------------------------

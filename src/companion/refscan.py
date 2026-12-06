@@ -40,6 +40,7 @@ from ruamel.yaml.scalarstring import ScalarString
 from companion.atomicio import os_reason
 from companion.backups import make_backup
 from companion.mentions import skip_mentions
+from companion.pathguard import is_denied_path
 from companion.surgical import splice_leaves, write_fields
 from companion.yaml_resolver import (
     INCLUDE_TAGS,
@@ -346,7 +347,9 @@ def iter_config_trees(
     conservative: when in doubt, parse. Such a file is *not* recorded in
     ``skipped``: it was read, proven incapable of holding the target or of
     extending the graph, and dropped on the evidence — nothing about the answer
-    is partial because of it.
+    is partial because of it. A file the path guard refuses is never
+    prefiltered: it is not read at all, and is recorded ``unreadable`` whatever
+    it holds (C-3).
 
     ``on_read`` is called with the location of every file the walk read, the
     prefiltered ones included, so a caller can say how many files its answer
@@ -372,7 +375,11 @@ def iter_config_trees(
             continue
         seen.add(str(abs_path))
 
-        if contains is not None and not _may_contain(abs_path, contains):
+        # The guard before the prefilter (C-3, hactl-companion #188): a refused file
+        # is never read, not even to rule it out, or `skipped` would answer whether
+        # its text holds the target. It goes on to `_load_or_skip`, which refuses it
+        # unread and records it `unreadable` whatever it holds.
+        if contains is not None and not is_denied_path(abs_path, base_path) and not _may_contain(abs_path, contains):
             if on_read is not None:
                 on_read(location)
             continue
