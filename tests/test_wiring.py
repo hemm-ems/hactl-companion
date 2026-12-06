@@ -7,7 +7,13 @@ from pathlib import Path
 import pytest
 from aiohttp.test_utils import TestClient
 
-from companion.wiring import NotWiredError, domain_keys, wired_target, wired_target_or_default
+from companion.wiring import (
+    NotWiredError,
+    UnresolvedWiringError,
+    domain_keys,
+    readable_domain_files,
+    wired_target,
+)
 
 
 def _cfg(tmp_path: Path, text: str) -> Path:
@@ -155,10 +161,51 @@ def test_read_paths_fall_back_instead_of_failing(tmp_path: Path, config_text: st
 
     Refusing them would strand a user who needs to inspect or clean up a file HA
     ignores — and the fallback has to be the conventional name, which is the
-    file such an entry is actually in.
+    file such an entry is actually in. Only for a domain with no key at all
+    (or an unreadable configuration.yaml), even under the strict read (D-27).
     """
     _cfg(tmp_path, config_text)
-    assert wired_target_or_default(tmp_path, "template", "template.yaml") == (tmp_path / "template.yaml").resolve()
+    files = readable_domain_files(tmp_path, "template", "template.yaml", strict=True, list_entries=True)
+    assert [entry.path for entry in files] == [(tmp_path / "template.yaml").resolve()]
+
+
+def test_a_strict_read_refuses_an_include_it_does_not_resolve(tmp_path: Path) -> None:
+    """D-27: `!include_dir_named` takes ids from file names; the strict read says so instead of guessing.
+
+    The lenient read (helpers) skipped it and fell back to the conventional
+    file — a `scripts.yaml` HA does not load when the domain is wired elsewhere.
+    """
+    _cfg(tmp_path, "script: !include_dir_named scripts\n")
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "morning.yaml").write_text("sequence: []\n", encoding="utf-8")
+    (tmp_path / "scripts.yaml").write_text("leftover:\n  sequence: []\n", encoding="utf-8")
+
+    with pytest.raises(UnresolvedWiringError, match="!include_dir_named"):
+        readable_domain_files(tmp_path, "script", "scripts.yaml", strict=True)
+    assert [e.path.name for e in readable_domain_files(tmp_path, "script", "scripts.yaml")] == ["scripts.yaml"], (
+        "the lenient read changed — the helper routes rely on it (D-27)"
+    )
+
+
+def test_a_dir_list_member_is_one_entry_for_a_list_domain(tmp_path: Path) -> None:
+    """D-27: for automation/template a `!include_dir_list` file is one entry carrying its own id."""
+    _cfg(tmp_path, "automation: !include_dir_list autos\n")
+    (tmp_path / "autos").mkdir()
+    (tmp_path / "autos" / "one.yaml").write_text("id: one\ntrigger: []\naction: []\n", encoding="utf-8")
+
+    files = readable_domain_files(tmp_path, "automation", "automations.yaml", strict=True, list_entries=True)
+    assert [(e.path.name, e.kind, e.writable) for e in files] == [("one.yaml", "single", False)]
+    with pytest.raises(UnresolvedWiringError):
+        readable_domain_files(tmp_path, "automation", "automations.yaml", strict=True)
+
+
+def test_a_wired_domain_with_empty_directories_reads_as_empty(tmp_path: Path) -> None:
+    """D-27: wired to an empty merge directory is zero entries, not the leftover conventional file."""
+    _cfg(tmp_path, "automation: !include_dir_merge_list autos\n")
+    (tmp_path / "autos").mkdir()
+    (tmp_path / "automations.yaml").write_text("- id: leftover\n", encoding="utf-8")
+
+    assert readable_domain_files(tmp_path, "automation", "automations.yaml", strict=True, list_entries=True) == []
 
 
 async def test_broken_configuration_does_not_break_reading_scripts(
@@ -208,10 +255,11 @@ def test_conventional_fallback_is_contained_too(tmp_path: Path) -> None:
     (tmp_path / "configuration.yaml").write_text("homeassistant:\n  name: Home\n", encoding="utf-8")
 
     with pytest.raises(NotWiredError):
-        wired_target_or_default(tmp_path, "automation", "../outside.yaml")
+        readable_domain_files(tmp_path, "automation", "../outside.yaml", strict=True)
     with pytest.raises(NotWiredError):
-        wired_target_or_default(tmp_path, "automation", "secrets.yaml")
+        readable_domain_files(tmp_path, "automation", "secrets.yaml", strict=True)
 
     # The guard still lets an ordinary name through — a check that refuses
     # everything is not a check.
-    assert wired_target_or_default(tmp_path, "automation", "automations.yaml") == (tmp_path / "automations.yaml")
+    files = readable_domain_files(tmp_path, "automation", "automations.yaml", strict=True)
+    assert [entry.path for entry in files] == [(tmp_path / "automations.yaml").resolve()]

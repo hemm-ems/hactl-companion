@@ -645,29 +645,63 @@ read instead would be the cheaper fix and the wrong one — it is what live-fire
 #105 was.
 
 The line between them is the SHAPE of the file, not the wiring that reached it:
-C-14 splices an entry into a document whose root IS the domain's mapping, so a
-member of `!include_dir_merge_named` is as writable as an `!include` target,
-while `configuration.yaml` and a package file — which keep the mapping under a
-key — are readable and not writable by the entry splice. A delete follows the
-read anyway (D-14): `DELETE /v1/config/helper` removes an entry kept under a
-key through `DELETE /v1/config/block`'s cut (C-14's proof, no fallback,
-`check_config` before and after), not through the splice; an update or a
-create into such a file is still refused. Two wirings are deliberately left
-unresolved (`!include_dir_named`, `!include_dir_list`): there an entry's
-identity comes from the file's name or position rather than from anything in
-the document, and inventing an id from a filename is what H-28 exists to stop.
-They are recorded in `wiring.UNRESOLVED_DIR_TAGS` with the reason, and the
-domain reads as unwired rather than as wrong.
+C-14 splices an entry into a document whose root IS the domain's collection, so
+a member of `!include_dir_merge_named` / `!include_dir_merge_list` is as
+writable as an `!include` target, while `configuration.yaml` and a package
+file — which keep the collection under a key — and a `!include_dir_list` member
+— which is one entry, not the collection — are readable and not writable by the
+entry splice (D-25). A helper delete follows the read anyway (D-14):
+`DELETE /v1/config/helper` removes an entry kept under a key through
+`DELETE /v1/config/block`'s cut (C-14's proof, no fallback, `check_config`
+before and after), not through the splice; every other refused write is refused
+for PUT and DELETE alike.
 
-- Enforced by: `tests/test_helpers_wiring.py` (all four wirings listed and
+**The law holds for every typed family, not for the one that was fixed.** It was
+written for helpers, and automations, scripts and templates kept reading one
+file through the create path's resolver: with `automation:
+!include_dir_merge_list automations/` every automation read answered 404, and
+with `script:` written inline the routes listed — and PUT and DELETE edited — a
+leftover `scripts.yaml` Home Assistant does not load (#189). So the sweep is
+derived from `ENDPOINT_META`'s typed tags, every read and write route × every
+wiring layout, and a new typed route fails it until it is classified.
+
+What is not resolved is refused, not guessed and not degraded (D-27, C-11's
+rule for the graph): `!include_dir_named`, and `!include_dir_list` for a
+mapping-shaped domain, take an entry's identity from the file rather than from
+the document. For automations and templates a `!include_dir_list` member carries
+its own `id:` / `unique_id:` and is resolved as a one-entry file. A read of a
+domain wired through an unresolved tag answers 409 naming the key and the
+reason; the conventional file answers only for an unwired domain. The helper
+routes keep the older lenient fallback for now — recorded as the sweep's one
+exemption, with its reason (D-27).
+
+The same reference reaches the same entry through every verb (D-26). The
+automation GET matched the config id only while DELETE fell back to the alias
+and then to a live entity_id, so a delete could act on a reference the read
+answered 404 for — and, with the id removed by another writer in between, on a
+different automation whose alias happened to be that string. GET, PUT and
+DELETE now share one resolver: config id, entity_id and alias are matched at
+once, one match acts, two or more are refused with 409 listing the candidates.
+
+- Enforced by: `tests/test_c15_reads.py` (the sweep: every `ENDPOINT_META` route
+  of the automation, script, template and helper families × include, inline
+  with a leftover conventional file, merge directory, package, `!include_dir_list`
+  and `!include_dir_named` — listed, readable, written or refused with the file
+  named and the file byte-identical; and the canary that classifies every typed
+  route), `tests/test_helpers_wiring.py` (all four helper wirings listed and
   readable, once per wiring; the update refused and naming the file for the
   two that keep entries under a key; a merge-dir member still writable; the
-  refusal leaving the file byte-identical; the unresolved tags carrying a
-  stated reason; a domain wired twice not counted twice; and the recursive
-  directory walk with its dotfile and `secrets.yaml` exclusions),
-  `tests/test_helper_nested_delete.py` (the delete of an entry kept under a
-  key, inline and in a package, and its refusals), and
-  `tests/integration/test_helper_inline_delete.py` (the same against HA)
+  unresolved tags carrying a stated reason; a domain wired twice not counted
+  twice; and the recursive directory walk with its dotfile and `secrets.yaml`
+  exclusions), `tests/test_wiring.py` (`strict` resolution),
+  `tests/test_automations.py` (each reference form through each verb, ambiguity
+  and unreadable states), `tests/test_helper_nested_delete.py` (the delete of a
+  helper kept under a key, inline and in a package, and its refusals),
+  `tests/integration/test_c15_wirings.py` (Home Assistant asked what it loads
+  from a merge directory, a `!include_dir_list` directory, an inline `script:`
+  beside a leftover `scripts.yaml` and a split template directory, and the
+  routes answering exactly that) and
+  `tests/integration/test_helper_inline_delete.py` (the helper delete against HA)
 
 ## C-16 — The tunnel carries HA, from the tunnel address, and nothing else
 
