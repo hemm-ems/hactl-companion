@@ -538,7 +538,14 @@ def entity_leaves(node: Any, path: tuple[Any, ...] = ()) -> list[tuple[list[Any]
 
 
 class ReplaceWriteError(Exception):
-    """An applied replace could not write a file; the message names it and the files already rewritten."""
+    """An applied replace could not write a file; ``reason`` names it and the files already rewritten.
+
+    Responses are built from ``reason``, never from ``str(exc)`` (CodeQL py/stack-trace-exposure).
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 def replace_yaml_literal(

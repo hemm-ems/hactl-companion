@@ -77,7 +77,7 @@ def _undo_or_refuse(undo: Callable[[], str], problem: str) -> str:
     try:
         return undo()
     except RollbackRefusedError as exc:
-        raise web.HTTPConflict(text=f"{problem}. {exc}") from exc
+        raise web.HTTPConflict(text=f"{problem}. {exc.reason}") from exc
     except OSError as exc:
         raise web.HTTPInternalServerError(
             text=f"{problem}. Undoing it failed too ({atomicio.os_reason(exc)}); the file keeps this write, and "

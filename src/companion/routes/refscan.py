@@ -199,7 +199,7 @@ async def post_ref_replace(request: web.Request) -> web.Response:
                 base, old, new, dry_run=dry_run, skipped=skipped, on_read=lambda _loc: _bump(row)
             )
         except ReplaceWriteError as exc:
-            raise web.HTTPInternalServerError(text=str(exc)) from exc
+            raise web.HTTPInternalServerError(text=exc.reason) from exc
     unwritable = unwritable_records(scan_extra_sources(base, old, sources, skipped=skipped, searched=searched), new)
     return web.json_response(
         {

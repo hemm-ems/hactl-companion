@@ -38,7 +38,15 @@ NEW_FILE_MODE = 0o644
 
 
 class RollbackRefusedError(Exception):
-    """An undo found the file changed after the write it undoes, and left it alone (D-21)."""
+    """An undo found the file changed after the write it undoes, and left it alone (D-21).
+
+    ``reason`` is the caller-facing sentence; responses are built from it, never
+    from ``str(exc)`` (CodeQL py/stack-trace-exposure).
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 def os_reason(exc: OSError) -> str:
