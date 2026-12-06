@@ -22,8 +22,11 @@ from collections.abc import Awaitable, Callable
 
 from aiohttp import web
 
-# Mutating routes that write no file in the config directory (each one's reason
-# is in tests/test_invariants.py::SERVICE_ENDPOINTS). They never take the lock.
+# Mutating routes outside the validated-write pipeline (each one's reason is in
+# tests/test_invariants.py::SERVICE_ENDPOINTS). They never take the lock. Note
+# that ``POST /v1/wireguard/config`` does write a file — ``<config>/hactl/<tunnel>.conf``
+# — but through ``atomic_write``, with no backup, validation or rollback, and in a
+# directory no other route writes, so there is no window for the lock to close.
 SERVICE_ROUTES: frozenset[tuple[str, str]] = frozenset(
     {
         ("POST", "/v1/ha/reload/{domain}"),
@@ -40,6 +43,13 @@ MUTATING_METHODS: frozenset[str] = frozenset({"PUT", "POST", "DELETE", "PATCH"})
 # 30 s request timeout, so a caller hears "nothing was written" instead of
 # timing out while its write still lands later.
 WAIT_SECONDS = 20.0
+
+# How long a file-writing request may take to deliver its body. The body is read
+# BEFORE the lock is taken (aiohttp caches it, so the handler's text()/json() still
+# work): a client that sends headers and then stalls — a tunnel dropping mid-PUT —
+# would otherwise hold the lock until TCP keepalive gives up, and every other write
+# would answer 503 for that long.
+BODY_SECONDS = 20.0
 
 # Seconds a refused caller is asked to wait before it tries again.
 RETRY_AFTER = "5"
@@ -66,6 +76,12 @@ async def write_lock_middleware(
     """Run a file-writing request under the app's write lock; any other request as it comes."""
     if not writes_files(request.method, _route_of(request)):
         return await handler(request)
+    try:
+        async with asyncio.timeout(BODY_SECONDS):
+            await request.read()
+    except TimeoutError:
+        message = f"The request body did not arrive within {BODY_SECONDS:g} s; nothing was written."
+        return web.json_response({"error": {"code": 408, "message": message}}, status=408)
     lock = request.app[WRITE_LOCK]
     try:
         async with asyncio.timeout(WAIT_SECONDS):
@@ -86,4 +102,4 @@ async def write_lock_middleware(
         lock.release()
 
 
-__all__ = ["SERVICE_ROUTES", "WAIT_SECONDS", "WRITE_LOCK", "write_lock_middleware", "writes_files"]
+__all__ = ["BODY_SECONDS", "SERVICE_ROUTES", "WAIT_SECONDS", "WRITE_LOCK", "write_lock_middleware", "writes_files"]

@@ -56,6 +56,8 @@ _WRITERS = {
     "NamedTemporaryFile",
     "TemporaryFile",
     "SpooledTemporaryFile",
+    "touch",
+    "truncate",
 }
 
 
@@ -80,6 +82,10 @@ def _writes(call: ast.Call) -> str | None:
             return None  # str.replace
         if name == "move" and not (isinstance(func, ast.Attribute) and _is_name(func.value, "shutil")):
             return None
+        if name == "truncate" and isinstance(func, ast.Attribute) and not _is_os(func.value):
+            return None  # an in-memory buffer's truncate
+        return f"{name}()"
+    if name == "write" and isinstance(func, ast.Attribute) and _is_os(func.value):
         return f"{name}()"
     if name == "open":
         if isinstance(func, ast.Attribute) and _is_os(func.value):
@@ -160,11 +166,15 @@ def test_the_gate_sees_each_kind_of_write(tmp_path: Path) -> None:
         "def e(p, q):\n    os.replace(p, q)\n"
         "def f(p):\n    os.open(p, os.O_WRONLY)\n"
         "def g(p):\n    open(p, mode='r+b')\n"
-        "def ok(p):\n    open(p, encoding='utf-8'); open(p, 'rb'); 'x'.replace('a', 'b')\n",
+        "def h(p):\n    Path(p).touch()\n"
+        "def i(p):\n    os.truncate(p, 0)\n"
+        "def j(fd):\n    os.write(fd, b'x')\n"
+        "def ok(p, buf):\n    open(p, encoding='utf-8'); open(p, 'rb'); 'x'.replace('a', 'b'); buf.truncate(0)\n",
         encoding="utf-8",
     )
     hits = _violations(tmp_path)
-    assert [h.split(" in ")[1].split(":")[0] for h in hits] == ["a", "b", "c", "d", "e", "f", "g"], hits
+    names = [h.split(" in ")[1].split(":")[0] for h in hits]
+    assert names == ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"], hits
 
 
 # ---------------------------------------------------------------------------
@@ -384,6 +394,37 @@ async def test_a_write_that_cannot_get_the_lock_answers_503_and_writes_nothing(
     assert resp.headers["Retry-After"] == writelock.RETRY_AFTER
     assert "nothing was written" in body["error"]["message"], body
     assert (config_dir / "automations.yaml").read_bytes() == before
+
+
+async def test_a_stalled_request_body_never_holds_the_write_lock(
+    client: TestClient, auth_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C-22 / D-20: the body is read before the lock, so a client that stalls mid-body blocks no other write.
+
+    Review of #193: with the body read inside the handler, a tunnel dropping in the
+    middle of a PUT held the lock until TCP keepalive gave up, and every other write
+    answered 503 for that long.
+    """
+    monkeypatch.setattr(writelock, "BODY_SECONDS", 1.0)
+    monkeypatch.setattr(writelock, "WAIT_SECONDS", 0.3)
+    assert client.server is not None
+    reader, writer = await asyncio.open_connection(client.server.host, client.server.port)
+    head = "".join(f"{k}: {v}\r\n" for k, v in auth_headers.items())
+    writer.write(
+        (
+            "PUT /v1/config/file?path=automations.yaml&dry_run=true HTTP/1.1\r\n"
+            f"Host: localhost\r\n{head}Content-Type: text/plain\r\nContent-Length: 100\r\n\r\n- id"
+        ).encode()
+    )
+    await writer.drain()
+    try:
+        await asyncio.sleep(0.1)  # the stalled request is now inside the middleware, waiting for its body
+        resp = await client.put("/v1/config/file?path=automations.yaml&dry_run=true", data="[]\n", headers=auth_headers)
+        assert resp.status != 503, await resp.text()
+        stalled = await asyncio.wait_for(reader.read(4096), timeout=5)
+        assert stalled.startswith(b"HTTP/1.1 408"), stalled[:200]
+    finally:
+        writer.close()
 
 
 async def test_a_removal_whose_manifest_cannot_be_written_is_moved_back(
