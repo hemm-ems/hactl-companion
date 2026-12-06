@@ -233,3 +233,38 @@ async def test_an_unhandled_exception_is_a_500_envelope_naming_only_its_class(
         "error": {"code": 500, "message": "Internal server error (RuntimeError); the traceback is in the companion log"}
     }
     assert any(r.exc_info and "hunter2" in str(r.exc_info[1]) for r in caplog.records), "traceback was not logged"
+
+
+@pytest.mark.parametrize("name", ["RepresenterError", "EmitterError", "SerializerError"])
+async def test_a_dump_side_yaml_error_is_a_500_not_the_users_file(
+    aiohttp_client: Any, config_dir: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """D-23: only LOAD-side YAML errors are the user's file (422). A dump-side error is a companion bug.
+
+    Review of #192: ``except YAMLError`` also caught ruamel's representer/emitter/
+    serializer errors, which would answer 422 "a config file: not valid YAML",
+    blame a file that is fine, and never be retried.
+    """
+    import ruamel.yaml.emitter
+    import ruamel.yaml.representer
+    import ruamel.yaml.serializer
+
+    error = {
+        "RepresenterError": ruamel.yaml.representer.RepresenterError,
+        "EmitterError": ruamel.yaml.emitter.EmitterError,
+        "SerializerError": ruamel.yaml.serializer.SerializerError,
+    }[name]
+
+    async def dump_fails(_request: web.Request) -> web.Response:
+        raise error("cannot represent an object")
+
+    monkeypatch.setenv("SUPERVISOR_TOKEN", TEST_TOKEN)
+    app = create_app(config_base_path=str(config_dir))
+    app.router.add_get("/v1/dumpfail", dump_fails)
+    client = await aiohttp_client(app)
+
+    resp = await client.get("/v1/dumpfail", headers={"Authorization": f"Bearer {TEST_TOKEN}"})
+
+    assert resp.status == 500, await resp.text()
+    body = await resp.json()
+    assert name in body["error"]["message"], body

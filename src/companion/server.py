@@ -10,7 +10,8 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from aiohttp import web
-from ruamel.yaml.error import YAMLError
+from ruamel.yaml.error import MarkedYAMLError
+from ruamel.yaml.reader import ReaderError
 
 from companion import __version__
 from companion.auth import bearer_token_valid, is_trusted_ingress
@@ -168,10 +169,14 @@ async def config_error_middleware(
     except UnknownIncludeTagError as exc:
         raise web.HTTPBadRequest(text=str(exc)) from exc
     except ConfigShapeError as exc:
-        raise web.HTTPUnprocessableEntity(text=str(exc)) from exc
-    except YAMLError as exc:
+        # Built from the error's fields, not str(exc) (CodeQL py/stack-trace-exposure).
+        raise web.HTTPUnprocessableEntity(text=f"{exc.location} must be a top-level {exc.shape}") from exc
+    except (ConfigYamlError, MarkedYAMLError, ReaderError) as exc:
         # A loader that knows its file raises ConfigYamlError naming it; one that
         # does not still answers 422, with the position and without the source line.
+        # Only LOAD-side errors are the user's file: a dump-side error
+        # (RepresenterError, EmitterError, SerializerError) is a companion bug and
+        # falls through to the 500 envelope rather than blaming the config.
         err = exc if isinstance(exc, ConfigYamlError) else ConfigYamlError.from_error("a config file", exc)
         error_logger.warning("%s %s: YAML error", request.method, request.path, exc_info=exc)
         raise web.HTTPUnprocessableEntity(text=err.describe()) from exc
