@@ -13,6 +13,7 @@ from ruamel.yaml.error import MarkedYAMLError, YAMLError
 from ruamel.yaml.nodes import MappingNode, Node
 from ruamel.yaml.representer import RoundTripRepresenter
 
+from companion import atomicio
 from companion.pathguard import confine, is_denied, is_denied_path
 
 
@@ -590,8 +591,7 @@ class YamlResolver:
         dir.
         """
         target = self._check_path(self._base / rel_path)
-        with target.open("w", encoding="utf-8") as stream:
-            self._yaml.dump(data, stream)
+        atomicio.atomic_write(target, self.dump_to_string(data))
 
     def read_source(self, rel_path: str) -> str:
         """The text of ``rel_path`` exactly as it is on disk, within base only.
@@ -611,5 +611,4 @@ class YamlResolver:
         spliced file keeps the line endings it was read with.
         """
         target = self._check_path(self._base / rel_path)
-        with target.open("w", encoding="utf-8", newline="") as stream:
-            stream.write(text)
+        atomicio.atomic_write(target, text)

@@ -78,6 +78,8 @@ Restart the add-on after changing the config. See `docs/wireguard.md` for the fu
 - Accessible only via HA Ingress — no port is exposed to the network.
 - `secrets.yaml` is always denied regardless of request.
 - Write operations default to dry-run and include automatic rollback on validation failure.
+- Writes run one at a time and replace a file whole (never half-written on a full disk). A rollback never
+  overwrites a change made in the meantime, for example in the HA UI: it answers 409 and names the backup instead.
 - CLI access is whitelisted; no arbitrary command execution.
 
 ## More information

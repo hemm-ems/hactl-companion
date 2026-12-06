@@ -16,6 +16,7 @@ can.
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import errno
 import json
@@ -30,11 +31,12 @@ import pytest
 from aiohttp.test_utils import TestClient
 from ruamel.yaml import YAML
 
-from companion import core_api, trash
+from companion import atomicio, core_api, trash, writelock
 from companion.backups import BACKUP_DIRNAME
 from companion.openapi import ENDPOINT_META
 from companion.refsources import ESPHOME_DIR, SEARCH_ONLY_SOURCES
-from companion.server import AUTH_EXEMPT_PATHS
+from companion.server import AUTH_EXEMPT_PATHS, create_app
+from tests.conftest import FIXTURES_DIR
 from tests.refsources_fixture import seed_all as seed_ref_sources
 
 _TEXT = "text/plain"
@@ -1080,3 +1082,230 @@ async def test_a_refused_rename_moves_nothing_and_copies_nothing(
     assert errno.errorcode[code] in text, text
     assert copies == [], f"{method} {path}: fell back to copying: {copies}"
     assert _snapshot(config_dir) == before, f"{method} {path}: a refused rename changed the disk"
+
+
+# ---------------------------------------------------------------------------
+# C-22: a write lands whole, one at a time, and its undo never erases another write
+# ---------------------------------------------------------------------------
+
+
+def test_the_write_lock_covers_exactly_the_file_writes() -> None:
+    """D-18: the lock's set is derived from the route table, and it is this table's FILE_WRITES, no more, no less.
+
+    The derivation (every mutating route but ``SERVICE_ROUTES``) locks a new
+    route by default; this pins that the two hand-kept sets agree, so a route
+    moved between the buckets here moves in ``writelock`` too.
+    """
+    derived = {key for key in ENDPOINT_META if writelock.writes_files(*key)}
+    assert derived == FILE_WRITES.keys(), (
+        f"write-locked routes {sorted(derived)} != FILE_WRITES {sorted(FILE_WRITES)}; "
+        "move the route between writelock.SERVICE_ROUTES and this table's buckets together"
+    )
+    assert SERVICE_ENDPOINTS.keys() == writelock.SERVICE_ROUTES
+
+
+def _lock_probes() -> list[Any]:
+    """Every FILE_WRITES route applied, and every gated one as its dry run too (D-18: dry runs queue as well)."""
+    cases = [pytest.param(method, path, True, id=f"{method} {path} apply") for method, path in sorted(FILE_WRITES)]
+    cases += [
+        pytest.param(method, path, False, id=f"{method} {path} dry run")
+        for method, path in sorted(k for k, v in FILE_WRITES.items() if v["gated"])
+    ]
+    return cases
+
+
+@pytest.mark.parametrize(("method", "path", "apply"), _lock_probes())
+async def test_every_file_write_waits_for_the_write_lock(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path, method: str, path: str, apply: bool
+) -> None:
+    """C-22, D-18: while another write holds the lock, a write does nothing; when it is released, it completes."""
+    probe = FILE_WRITES[(method, path)]
+    if seed := probe.get("seed"):
+        seed(config_dir)
+    before = _snapshot(config_dir)
+    lock = client.app[writelock.WRITE_LOCK]
+
+    await lock.acquire()
+    try:
+        request = asyncio.create_task(
+            client.request(method, _probe_url(probe, apply=apply), **_request_kwargs(probe, auth_headers, apply=apply))
+        )
+        await asyncio.sleep(0.2)
+        assert not request.done(), f"{method} {path} answered while another write held the lock"
+        assert _snapshot(config_dir) == before, f"{method} {path} touched the disk while another write held the lock"
+    finally:
+        lock.release()
+    resp = await request
+    assert resp.status < 400, await resp.text()
+
+
+@pytest.mark.parametrize(("method", "path"), _params(k for k in ENDPOINT_META if k[0] == "GET"))
+async def test_reads_never_wait_for_the_write_lock(
+    client: TestClient, auth_headers: dict[str, str], method: str, path: str
+) -> None:
+    """C-22: a read answers while a write holds the lock (whatever it answers, it does not queue)."""
+    lock = client.app[writelock.WRITE_LOCK]
+    await lock.acquire()
+    try:
+        async with asyncio.timeout(5):
+            resp = await client.request(method, _url(path), headers=auth_headers)
+            await resp.read()
+    finally:
+        lock.release()
+
+
+def _fresh_config_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A second config directory with the standard fixtures, as ``conftest.config_dir`` builds one."""
+    root = tmp_path_factory.mktemp("alone")
+    for src in FIXTURES_DIR.iterdir():
+        if src.is_file() and src.suffix in (".yaml", ".yml"):
+            shutil.copy2(src, root / src.name)
+        elif src.is_dir():
+            shutil.copytree(src, root / src.name)
+    return root
+
+
+@pytest.mark.parametrize(("method", "path"), _params(FILE_WRITES.keys()))
+async def test_a_rolled_back_write_never_erases_a_write_queued_behind_it(
+    client: TestClient,
+    aiohttp_client: Any,
+    tmp_path_factory: pytest.TempPathFactory,
+    auth_headers: dict[str, str],
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+) -> None:
+    """C-22 (#187): a write that arrives during another write's validation is not erased by its rollback.
+
+    Writer A puts the file this route writes (``configuration.yaml`` for the
+    routes that move paths) and blocks in its ``check_config`` after the write.
+    Writer B, this route, arrives in that window. A's check then finds a new
+    warning and A rolls back. The disk must end exactly as B alone leaves a
+    fresh copy of the fixtures: B ran after A's rollback, not before it.
+    Without the lock, B wrote inside A's window and A's whole-file restore
+    erased it while B had been answered success.
+    """
+    probe = FILE_WRITES[(method, path)]
+    if seed := probe.get("seed"):
+        seed(config_dir)
+
+    # The reference: B alone, on a second copy of the same fixtures.
+    alone_dir = _fresh_config_dir(tmp_path_factory)
+    if seed:
+        seed(alone_dir)
+    alone = await aiohttp_client(create_app(config_base_path=str(alone_dir)))
+    ref = await alone.request(method, _probe_url(probe, apply=True), **_request_kwargs(probe, auth_headers, apply=True))
+    assert ref.status < 400, await ref.text()
+    expected = _outside_backups(_snapshot(alone_dir))
+
+    calls: list[int] = []
+    validating = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _report() -> core_api.ConfigReport:
+        calls.append(1)
+        if len(calls) == 2:  # A, after its write
+            validating.set()
+            await release.wait()
+            return _WARNED
+        return _CLEAN
+
+    monkeypatch.setattr(core_api, "check_config_report", _report)
+    shared = probe.get("surgical", "configuration.yaml")
+    original = (config_dir / shared).read_text(encoding="utf-8")
+    a = asyncio.create_task(
+        client.put(
+            f"/v1/config/file?path={shared}&dry_run=false",
+            headers={**auth_headers, "Content-Type": _TEXT},
+            data=original + "\n# written by A\n",
+        )
+    )
+    async with asyncio.timeout(5):
+        await validating.wait()
+    b = asyncio.create_task(
+        client.request(method, _probe_url(probe, apply=True), **_request_kwargs(probe, auth_headers, apply=True))
+    )
+    await asyncio.sleep(0.2)
+    assert not b.done(), f"{method} {path} ran inside another write's validation window"
+    release.set()
+
+    a_resp = await a
+    assert a_resp.status == 400, await a_resp.text()
+    b_resp = await b
+    assert b_resp.status < 400, await b_resp.text()
+    assert _outside_backups(_snapshot(config_dir)) == expected, (
+        f"{method} {path}: the disk differs from what this write alone leaves; A's rollback erased part of it"
+    )
+
+
+@pytest.mark.parametrize("stage", ["write", "backup"])
+@pytest.mark.parametrize(("method", "path"), _params(FILE_WRITES.keys()))
+async def test_a_failed_write_leaves_every_file_intact(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    stage: str,
+) -> None:
+    """C-22: ENOSPC halfway through a write leaves every file as it was, and the answer is a JSON error.
+
+    ``write`` fails the first write that is not a rotation backup (the file
+    itself, or a removal's manifest); ``backup`` fails the C-5 backup before
+    it. The failure writes half the bytes into the temp file first, as a full
+    disk does. Routes that write no bytes at that stage (a restore and the
+    trash empty only rename and delete; a removal keeps no rotation backup)
+    must not reach the injection and must succeed.
+    """
+    probe = FILE_WRITES[(method, path)]
+    if seed := probe.get("seed"):
+        seed(config_dir)
+    before = _outside_backups(_snapshot(config_dir))
+    fired: list[Path] = []
+    real_write = atomicio.atomic_write
+    real_write_all = atomicio._write_all
+    failing = False
+
+    def _enospc(fd: int, data: bytes) -> None:
+        if not failing:
+            real_write_all(fd, data)
+            return
+        os.write(fd, data[: len(data) // 2])
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    def _write(target: Path, data: str | bytes, **kwargs: Any) -> str:
+        nonlocal failing
+        is_backup = ".bak." in target.name and target.parent.name == BACKUP_DIRNAME
+        failing = not fired and is_backup == (stage == "backup")
+        if failing:
+            fired.append(target)
+        try:
+            return real_write(target, data, **kwargs)
+        finally:
+            failing = False
+
+    monkeypatch.setattr(atomicio, "atomic_write", _write)
+    monkeypatch.setattr(atomicio, "_write_all", _enospc)
+
+    resp = await client.request(
+        method, _probe_url(probe, apply=True), **_request_kwargs(probe, auth_headers, apply=True)
+    )
+    text = await resp.text()
+    writes_no_bytes = "restores_path" in probe or "empties_trash" in probe
+    keeps_no_backup = writes_no_bytes or "removes_path" in probe
+    if writes_no_bytes or (stage == "backup" and keeps_no_backup):
+        assert not fired, f"{method} {path} wrote {fired} at the {stage} stage; declare it a writer here"
+        assert resp.status < 400, text
+        return
+    assert fired, f"{method} {path}: the probe never reached its {stage} write"
+    assert resp.status >= 500, f"{method} {path} answered {resp.status} after a failed write: {text}"
+    assert resp.content_type == "application/json", f"{method} {path}: not a JSON envelope: {text}"
+    assert "ENOSPC" in (await resp.json())["error"]["message"], text
+    after = _outside_backups(_snapshot(config_dir))
+    assert after == before, (
+        f"{method} {path}: a failed write changed {sorted(set(after.items()) ^ set(before.items()))}"
+    )
+    strays = [p for p in config_dir.rglob(f"*{atomicio.TEMP_SUFFIX}")]
+    assert not strays, f"{method} {path}: left temp files {strays}"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import errno
 import logging
 import os
 import re
@@ -12,7 +13,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from companion import blockrm, guarded, trash
+from companion import atomicio, blockrm, guarded, trash
 from companion.backups import backup_dir, make_backup
 from companion.loadgraph import GraphUnreadableError, load_graph
 from companion.params import parse_bool_param
@@ -231,15 +232,24 @@ async def put_config_file(request: web.Request) -> web.Response:
 
     # Back up the existing file (a brand-new file has nothing to back up — this
     # distinction drives the rollback path below).
-    backup_name = make_backup(target, base=base)
+    # Both whole or not at all (C-22): a failure in either leaves the file as it was.
+    try:
+        backup_name = make_backup(target, base=base)
+    except OSError as exc:
+        raise web.HTTPInternalServerError(
+            text=f"{rel_path} could not be backed up ({_os_reason(exc)}); nothing was written"
+        ) from exc
     existed = backup_name is not None
     backup_path = backup_dir(target) / backup_name if backup_name is not None else None
-
-    # Write new content
-    target.write_text(new_content, encoding="utf-8")
+    try:
+        written = await asyncio.to_thread(atomicio.atomic_write, target, new_content)
+    except OSError as exc:
+        raise web.HTTPInternalServerError(
+            text=f"{rel_path} could not be written ({_os_reason(exc)}); the file is unchanged"
+        ) from exc
 
     def undo() -> str:
-        _rollback(target, backup_path, existed)
+        _rollback(target, backup_path, existed, written=written)
         return _rollback_note(existed)
 
     # A check that cannot run after the write undoes it, as before #165: a slow or failing validator must
@@ -375,15 +385,16 @@ async def delete_config_file(request: web.Request) -> web.Response:
     except trash.RefusedError as exc:
         raise _refusal(exc) from exc
 
-    validated = await _validate_change(before, change=f"removing {found.rel}", undo=lambda: _move_back_note(batch))
+    validated = await _validate_change(
+        before, change=f"removing {found.rel}", undo=lambda: _move_back_note(batch, "Config validation failed")
+    )
 
     try:
         await asyncio.to_thread(trash.write_manifest, batch, root, kind=found.kind, loaded=loaded, validated=validated)
     except OSError as exc:
-        rel = os.path.relpath(batch.directory, root)
-        raise web.HTTPInternalServerError(
-            text=f"{found.rel} was moved to {rel}, but its manifest could not be written ({_os_reason(exc)})"
-        ) from exc
+        # A batch without a manifest cannot be restored (C-20), so the move is undone: whole or not at all (C-22).
+        problem = f"{found.rel}'s trash manifest could not be written ({_os_reason(exc)})"
+        raise web.HTTPInternalServerError(text=f"{problem}. {_move_back_note(batch, problem)}") from exc
     return web.json_response(
         {
             "status": "moved",
@@ -395,13 +406,18 @@ async def delete_config_file(request: web.Request) -> web.Response:
     )
 
 
-def _move_back_note(batch: trash.Batch) -> str:
-    """Undo a validated move that failed; a move back that fails too is a 500 naming the batch."""
+def _move_back_note(batch: trash.Batch, problem: str) -> str:
+    """Undo a move that failed after it; a move back that fails too names the batch.
+
+    The path created again in the meantime is someone else's write, which the
+    move back refuses to replace: a 409 (D-21). Any other failure is a 500.
+    """
     try:
         trash.move_back(batch)
     except OSError as exc:
-        raise web.HTTPInternalServerError(
-            text=f"Config validation failed after the move, and moving it back failed too ({_os_reason(exc)}); "
+        error = web.HTTPConflict if exc.errno == errno.EEXIST else web.HTTPInternalServerError
+        raise error(
+            text=f"{problem} after the move, and moving it back failed too ({_os_reason(exc)}); "
             f"the path is in {batch.directory}"
         ) from exc
     return "Moved back; nothing is in the trash."

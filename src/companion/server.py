@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
@@ -29,6 +30,7 @@ from companion.routes import (
     wireguard,
     wiring,
 )
+from companion.writelock import WRITE_LOCK, write_lock_middleware
 from companion.yaml_resolver import UnknownIncludeTagError
 
 logger = logging.getLogger("companion.access")
@@ -183,8 +185,11 @@ def create_app(config_base_path: str = "/config") -> web.Application:
             error_envelope_middleware,
             unsupported_include_middleware,
             auth_middleware,
+            # Innermost: only an authenticated request may queue for the write lock (C-22, D-18).
+            write_lock_middleware,
         ]
     )
+    app[WRITE_LOCK] = asyncio.Lock()
 
     # Store shared config
     app["version"] = __version__

@@ -834,6 +834,62 @@ removed, or the next attempt would take the remains for a success.
   and `make test-wg` (an add-on start with DNS down; the tunnel and HA behind it
   are reachable once DNS is back, with no REST call and no restart)
 
+## C-22 — A write lands whole, one at a time, and its undo never erases another write
+
+**Whole or not at all.** Every byte this service writes to a file goes through
+`atomicio.atomic_write`. It writes a temp file in the target's directory
+(hidden, not `*.yaml`, so no `!include_dir_*` loads it), fsyncs it, gives it
+the target's mode and owner, and renames it over the target with
+`os.replace`. A write that fails (ENOSPC, EIO, a killed process) leaves the
+target as it was and the temp file gone. The route answers a JSON 5xx naming
+the file and the error, never a truncated file and a `text/plain` 500. A
+config file is never opened for writing in place. Moves into and out of the
+trash were already whole, since they are one `os.rename` (C-18, C-20).
+
+**One at a time.** Every request to a file-writing route holds the app's one
+write lock (`writelock`, D-18) for its whole handler: read, plan, backup, write,
+`check_config` before and after, rollback, reload. Dry runs hold it too. Which
+routes those are is derived: every PUT/POST/DELETE route except
+`writelock.SERVICE_ROUTES`. A new mutating route is therefore locked until
+someone decides it writes no file. Read routes never wait for it. A request
+that cannot get the lock within 20 s answers 503 with `Retry-After`, nothing
+written (D-20).
+
+**The undo never erases a write it did not make.** Inside the companion the
+lock makes this impossible: no other write runs between a write and its
+rollback. A writer outside the companion can still change the file, since
+Home Assistant's UI writes `automations.yaml` too (hactl H-26: hactl is never
+the only caller). So a write records the sha256 of what it put on disk, and a
+rollback restores the backup (or removes the new file) only while the file
+still has that hash. Otherwise it refuses with 409. The message keeps the
+validation lines and names the backup, and the other writer's bytes stay
+(D-21). A trash move back that finds the path again refuses the same way.
+
+- Enforced by: `tests/test_write_safety.py::test_no_file_is_written_outside_atomic_write`
+  (an AST scan of `src/companion`: no `open(..., "w")`, `write_text`,
+  `write_bytes`, `shutil.copy*`, `os.replace` or raw `os.open` outside
+  `atomicio.py`; the one allowance, the build-time spec writer, has its reason),
+  `::test_atomic_write_*` (old or new bytes, never a mix; mode kept; temp file
+  gone; a symlink refused),
+  `tests/test_invariants.py::test_the_write_lock_covers_exactly_the_file_writes`
+  (the derived set equals `FILE_WRITES`, the service set `SERVICE_ENDPOINTS`),
+  `::test_every_file_write_waits_for_the_write_lock` (every FILE_WRITES route,
+  applied and dry run, does nothing while the lock is held, then completes),
+  `::test_reads_never_wait_for_the_write_lock` (every GET route),
+  `::test_a_rolled_back_write_never_erases_a_write_queued_behind_it` (every
+  FILE_WRITES route queued behind a `PUT /v1/config/file` of the file it writes,
+  which `check_config` then rolls back: the disk ends exactly as if that write
+  had never been made),
+  `::test_a_failed_write_leaves_every_file_intact` (every FILE_WRITES route
+  with ENOSPC injected into its write: JSON 5xx, every file outside the backups
+  byte for byte as before),
+  `tests/test_write_safety.py::test_the_reported_race_no_longer_erases_the_queued_create`
+  (#187's reproduction), `::test_a_rollback_never_overwrites_a_write_made_outside_the_companion`
+  (409, the outside bytes kept, the backup named), `::test_a_new_file_changed_outside_is_not_removed_by_the_rollback`,
+  `::test_a_block_removal_rollback_never_overwrites_a_write_made_outside` (the
+  guard `DELETE /v1/config/helper` shares), `::test_a_removal_whose_manifest_cannot_be_written_is_moved_back`,
+  `::test_a_write_that_cannot_get_the_lock_answers_503_and_writes_nothing`
+
 ---
 
 Client-side counterparts (retry idempotency, CLI confirm gate, vendored-spec
