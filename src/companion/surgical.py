@@ -54,6 +54,7 @@ falls back exactly as above.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from io import StringIO
@@ -64,6 +65,7 @@ from aiohttp import web
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
+from companion import atomicio
 from companion.backups import make_backup
 from companion.pathguard import is_denied_path, is_within
 
@@ -149,12 +151,21 @@ def save_entry(base: str | Path, path: str | Path, data: Any, source: str, edit:
     if spliced is not None and not _parses_back_to(spliced, data, yaml):
         spliced = None
 
-    make_backup(target, base=base)
-    with target.open("w", encoding="utf-8", newline="") as stream:
-        if spliced is None:
-            yaml.dump(data, stream)
-        else:
-            stream.write(spliced)
+    if spliced is None:
+        buffer = StringIO()
+        yaml.dump(data, buffer)
+        text = buffer.getvalue()
+    else:
+        text = spliced
+    # Whole or not at all (C-22): a failed backup writes nothing, a failed write leaves the file as it was.
+    try:
+        make_backup(target, base=base)
+        atomicio.atomic_write(target, text)
+    except OSError as exc:
+        name = os.path.relpath(target, Path(base).resolve())
+        raise web.HTTPInternalServerError(
+            text=f"{name} could not be written ({atomicio.os_reason(exc)}); the file is unchanged"
+        ) from exc
     return spliced is not None
 
 

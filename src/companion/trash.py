@@ -38,6 +38,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from companion import atomicio
 from companion.backups import BACKUP_DIRNAME
 from companion.pathguard import DENIED_DIRS, confine_leaf, is_denied, is_denied_path
 from companion.paths import hactl_dir
@@ -416,9 +417,7 @@ def write_manifest(batch: Batch, root: Path, **fields: Any) -> list[dict[str, An
         **fields,
         "entries": rows,
     }
-    tmp = batch.manifest.with_name(batch.manifest.name + ".tmp")
-    tmp.write_text(json.dumps(document, indent=2, sort_keys=False) + "\n", encoding="utf-8")
-    os.replace(tmp, batch.manifest)
+    atomicio.atomic_write(batch.manifest, json.dumps(document, indent=2, sort_keys=False) + "\n")
     return rows
 
 

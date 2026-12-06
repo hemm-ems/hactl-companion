@@ -34,7 +34,7 @@ from typing import Any
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
-from companion import surgical
+from companion import atomicio, surgical
 from companion.backups import BACKUP_DIRNAME
 from companion.loadgraph import Mount, load_mounts
 from companion.paths import hactl_dir
@@ -408,10 +408,9 @@ def unchanged(plan_: BlockPlan) -> bool:
         return False
 
 
-def write(plan_: BlockPlan) -> None:
-    """Write the cut file, keeping its line endings (the cut never re-emits a byte)."""
-    with open(plan_.target, "w", encoding="utf-8", newline="") as stream:
-        stream.write(plan_.cut.result)
+def write(plan_: BlockPlan) -> str:
+    """Write the cut file whole (C-22), keeping its line endings (the cut never re-emits a byte); its sha256."""
+    return atomicio.atomic_write(plan_.target, plan_.cut.result)
 
 
 __all__ = ["TYPED", "BlockPlan", "BlockRefusedError", "Mount", "plan", "plan_entry", "resolve", "unchanged", "write"]

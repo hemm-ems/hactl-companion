@@ -11,16 +11,15 @@ and one copy of the guard is the only way the two stay the same guard.
 from __future__ import annotations
 
 import asyncio
-import errno
 import os
-import shutil
 from collections.abc import Callable
 from pathlib import Path
 
 from aiohttp import web
 
-from companion import blockrm, core_api
-from companion.backups import backup_dir, make_backup
+from companion import atomicio, blockrm, core_api
+from companion.atomicio import RollbackRefusedError
+from companion.backups import BACKUP_DIRNAME, backup_dir, make_backup
 
 
 async def config_report() -> core_api.ConfigReport | str | bool:
@@ -64,27 +63,53 @@ async def validate_change(before: core_api.ConfigReport | None, *, change: str, 
         return False
     after = await config_report()
     if not isinstance(after, core_api.ConfigReport):
-        note = undo()
-        raise web.HTTPServiceUnavailable(text=f"Config validation could not run: {after or 'no validator'}. {note}")
+        problem = f"Config validation could not run: {after or 'no validator'}"
+        raise web.HTTPServiceUnavailable(text=f"{problem}. {_undo_or_refuse(undo, problem)}")
     added = after.added_since(before)
     if added:
-        note = undo()
-        raise web.HTTPBadRequest(text=f"Config validation failed: {change} adds: {'; '.join(added)}. {note}")
+        problem = f"Config validation failed: {change} adds: {'; '.join(added)}"
+        raise web.HTTPBadRequest(text=f"{problem}. {_undo_or_refuse(undo, problem)}")
     return True
 
 
-def rollback(target: Path, backup_path: Path | None, existed: bool) -> None:
-    """Undo a just-written file: restore the backup, or remove a brand-new file."""
+def _undo_or_refuse(undo: Callable[[], str], problem: str) -> str:
+    """Run ``undo``; when it finds the file changed by another writer, the answer is 409 with ``problem`` (D-21)."""
+    try:
+        return undo()
+    except RollbackRefusedError as exc:
+        raise web.HTTPConflict(text=f"{problem}. {exc}") from exc
+    except OSError as exc:
+        raise web.HTTPInternalServerError(
+            text=f"{problem}. Undoing it failed too ({atomicio.os_reason(exc)}); the file keeps this write, and "
+            f"its content before it is in {BACKUP_DIRNAME}/ beside it."
+        ) from exc
+
+
+def rollback(target: Path, backup_path: Path | None, existed: bool, *, written: str) -> None:
+    """Undo a just-written file: restore the backup, or remove a brand-new file (C-22, D-21).
+
+    ``written`` is the sha256 :func:`atomicio.atomic_write` returned for the
+    write being undone. The companion's write lock keeps its own writers out
+    of the window, but Home Assistant's UI writes these files too: when the
+    file no longer has that hash, somebody else wrote it after this write, and
+    restoring the backup over it would erase their write. The undo then
+    refuses (:class:`RollbackRefusedError`), naming the backup.
+    """
+    if atomicio.file_digest(target) != written:
+        if existed and backup_path is not None:
+            kept = f"the content before this write is {BACKUP_DIRNAME}/{backup_path.name} beside it"
+            msg = f"{target.name} changed after this write; the backup was not restored over it, and {kept}."
+        else:
+            msg = f"{target.name} changed after this write, which created it; it was not removed."
+        raise RollbackRefusedError(msg)
     if existed and backup_path is not None and backup_path.is_file():
-        shutil.copy2(backup_path, target)
+        atomicio.atomic_write(target, backup_path.read_bytes())
     elif not existed:
         target.unlink(missing_ok=True)
 
 
-def os_reason(exc: OSError) -> str:
-    """An OSError as ``ENOSPC: No space left on device``: its code and text, not its repr."""
-    name = errno.errorcode.get(exc.errno or 0, "OSError")
-    return f"{name}: {exc.strerror}" if exc.strerror else name
+# Kept under its old name for the routes that import it from here.
+os_reason = atomicio.os_reason
 
 
 async def apply_block(plan: blockrm.BlockPlan, base: str) -> tuple[bool, str]:
@@ -102,20 +127,25 @@ async def apply_block(plan: blockrm.BlockPlan, base: str) -> tuple[bool, str]:
     if not await asyncio.to_thread(blockrm.unchanged, plan):
         raise web.HTTPConflict(text=f"{plan.rel} changed since it was read; nothing was written. Ask again.")
     target = plan.target
-    backup_name = make_backup(target, base=base)
+    try:
+        backup_name = make_backup(target, base=base)
+    except OSError as exc:
+        raise web.HTTPInternalServerError(
+            text=f"{plan.rel} could not be backed up ({os_reason(exc)}); nothing was written"
+        ) from exc
     backup_path = backup_dir(target) / backup_name if backup_name is not None else None
     if backup_name is None or backup_path is None:
         raise web.HTTPInternalServerError(text=f"{plan.rel} could not be backed up; nothing was written")
     try:
-        await asyncio.to_thread(blockrm.write, plan)
+        written = await asyncio.to_thread(blockrm.write, plan)
     except OSError as exc:
-        rollback(target, backup_path, True)
+        # The write is whole or not at all (C-22): the file was never touched.
         raise web.HTTPInternalServerError(
-            text=f"{plan.rel} could not be written ({os_reason(exc)}); the backup was restored"
+            text=f"{plan.rel} could not be written ({os_reason(exc)}); the file is unchanged"
         ) from exc
 
     def undo() -> str:
-        rollback(target, backup_path, True)
+        rollback(target, backup_path, True, written=written)
         return "Backup restored."
 
     validated = await validate_change(before, change=f"removing {plan.key} from {plan.rel}", undo=undo)

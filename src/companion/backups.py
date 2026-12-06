@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import contextlib
 import glob
-import shutil
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
 
+from companion import atomicio
 from companion.pathguard import confine
 
 # How many timestamped backups to retain per file.
@@ -50,7 +51,8 @@ def make_backup(path: str | Path, *, base: str | Path, keep: int = MAX_BACKUPS) 
     dest_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
     backup_name = f"{path.name}.bak.{timestamp}"
-    shutil.copy2(path, dest_dir / backup_name)
+    # Whole or not at all (C-22): a half backup would be what a rollback restores.
+    atomicio.atomic_write(dest_dir / backup_name, path.read_bytes(), mode=stat.S_IMODE(path.stat().st_mode))
     _prune_backups(path, keep=keep)
     return backup_name
 

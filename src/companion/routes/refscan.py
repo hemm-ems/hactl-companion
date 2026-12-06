@@ -26,6 +26,7 @@ from aiohttp import web
 from companion.mentions import check_ids
 from companion.refscan import (
     EntityRef,
+    ReplaceWriteError,
     ScanHit,
     SkipLog,
     replace_yaml_literal,
@@ -193,9 +194,12 @@ async def post_ref_replace(request: web.Request) -> web.Response:
     changes: list[dict[str, Any]] = []
     if SOURCE_CONFIG in sources:
         row = config_counter(base, searched)
-        changes = replace_yaml_literal(
-            base, old, new, dry_run=dry_run, skipped=skipped, on_read=lambda _loc: _bump(row)
-        )
+        try:
+            changes = replace_yaml_literal(
+                base, old, new, dry_run=dry_run, skipped=skipped, on_read=lambda _loc: _bump(row)
+            )
+        except ReplaceWriteError as exc:
+            raise web.HTTPInternalServerError(text=str(exc)) from exc
     unwritable = unwritable_records(scan_extra_sources(base, old, sources, skipped=skipped, searched=searched), new)
     return web.json_response(
         {

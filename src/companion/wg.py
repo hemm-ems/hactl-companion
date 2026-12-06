@@ -14,7 +14,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from companion import paths
+from companion import atomicio, paths
 from companion.pathguard import confine
 
 logger = logging.getLogger(__name__)
@@ -60,8 +60,8 @@ def materialize(tunnel: str, persist_dir: Path | None = None) -> bool:
         return False
     _WG_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     dst = _runtime_path(tunnel)
-    dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-    dst.chmod(0o600)
+    # 0600 from the first byte (D-21): write_text then chmod left the private key world-readable in between.
+    atomicio.atomic_write(dst, src.read_text(encoding="utf-8"), mode=0o600)
     return True
 
 
@@ -77,8 +77,7 @@ def save_config(tunnel: str, conf_text: str, persist_dir: Path | None = None) ->
     _validate_conf(conf_text)
     persist_dir.mkdir(parents=True, exist_ok=True)
     persist = _persist_path(tunnel, persist_dir)
-    persist.write_text(conf_text, encoding="utf-8")
-    persist.chmod(0o600)
+    atomicio.atomic_write(persist, conf_text, mode=0o600)
     materialize(tunnel, persist_dir)
     return persist
 

@@ -37,6 +37,7 @@ from typing import Any, cast
 
 from ruamel.yaml.scalarstring import ScalarString
 
+from companion.atomicio import os_reason
 from companion.backups import make_backup
 from companion.mentions import skip_mentions
 from companion.surgical import splice_leaves, write_fields
@@ -536,6 +537,10 @@ def entity_leaves(node: Any, path: tuple[Any, ...] = ()) -> list[tuple[list[Any]
     return leaves
 
 
+class ReplaceWriteError(Exception):
+    """An applied replace could not write a file; the message names it and the files already rewritten."""
+
+
 def replace_yaml_literal(
     base: str | Path,
     target: str,
@@ -640,14 +645,23 @@ def replace_yaml_literal(
     # here, so a failure while working out one file's new content cannot leave
     # the files before it in the walk already renamed.
     if not dry_run:
+        written: list[str] = []
         for rel, abs_path, data, spliced in writes:
             # Back up the prior content before overwriting (C-5: every applied
-            # write gets a backup, same as the PUT/POST config routes).
-            make_backup(abs_path, base=base_path)
-            if spliced is None:
-                resolver.save(rel, data)
-            else:
-                resolver.save_source(rel, spliced)
+            # write gets a backup, same as the PUT/POST config routes). Each
+            # write is whole or not at all (C-22); a failure names what the
+            # files before it already hold.
+            try:
+                make_backup(abs_path, base=base_path)
+                if spliced is None:
+                    resolver.save(rel, data)
+                else:
+                    resolver.save_source(rel, spliced)
+            except OSError as exc:
+                done = f"already rewritten: {', '.join(written)}" if written else "no file was rewritten"
+                msg = f"{rel} could not be written ({os_reason(exc)}); it is unchanged, {done}"
+                raise ReplaceWriteError(msg) from exc
+            written.append(rel)
 
     changes.sort(key=lambda c: (c["location"], c["path"]))
     return changes
