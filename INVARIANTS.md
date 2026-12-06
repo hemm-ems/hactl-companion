@@ -321,8 +321,10 @@ mapping lives in middleware, so a new route inherits it.
 - Enforced by: `tests/test_error_envelope.py` — every route in `ENDPOINT_META`
   is driven with its conformance probes against a config whose YAML files are
   all malformed, and again with every file the wrong top-level type: no
-  answer is a 5xx, every error is the envelope, and every fixed-file entry
-  route answers 422; an exception escaping a handler is a 500 envelope.
+  answer is a 5xx and every error is the envelope. Every fixed-file entry
+  route, with only its own file broken, answers 422 (a create whose
+  `configuration.yaml` cannot be read refuses earlier, with C-10's 400). An
+  exception escaping a handler is a 500 envelope naming only its class.
   `tests/test_auth.py::test_error_responses_use_json_envelope` (401, 400)
 
 ## C-9 — The related-graph is reconciled against HA's own answer

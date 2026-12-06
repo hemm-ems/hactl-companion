@@ -137,8 +137,7 @@ async def config_error_middleware(
     retry arithmetic is below). The message is built from the error's fields,
     never ``str()`` of ruamel's error, which quotes the offending source line.
 
-    Turn an unsupported include directive into a 400, on every route at once.
-
+    An unsupported include directive is a 400 instead, also on every route at once.
     An include-family tag this build does not implement (:mod:`companion.yaml_resolver`)
     is a deliberate hard failure: whatever the tag names would be silently absent
     from the resolved config, and a partial answer presented as a whole one is the
