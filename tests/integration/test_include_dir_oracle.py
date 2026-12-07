@@ -268,3 +268,182 @@ class TestIncludeContextMatchesHomeAssistant:
         assert [item["id"] for item in resolved] == ["hactl_incctx_lexical" if lexical else "hactl_incctx_real"], (
             f"HA loaded the leaf in {loaded_dir}/; the resolver inlined {resolved!r}"
         )
+
+
+# ---------------------------------------------------------------------------
+# `..` behind a DIRECTORY symlink (D-28, revised after the #196 review)
+# ---------------------------------------------------------------------------
+#
+# `DD_LINK` is a symlink to the directory `DD_REAL/a/b`. HA joins an include to
+# the includer's name without normalizing it, so `DD_LINK/..` is whatever the
+# kernel makes of it: the parent of where the link points, `DD_REAL/a`. A string
+# rewrite makes it /config instead. Every file below sits at the physical answer,
+# and a decoy with another id at the string answer where one can exist (two
+# levels up normalizes to outside /config, so that one has none).
+
+DD_REAL = "hactl_incdd"
+DD_LINK = "hactl_incdd_pk"
+DD_TOKEN = "sensor.hactl_incdd_probe"
+DD_VIEW = "hactl_incdd_view.yaml"
+
+
+def _dd_leaf(slug: str) -> str:
+    return f"id: {slug}\nalias: {slug}\ndescription: watches {DD_TOKEN}\ntrigger: []\naction: []\n"
+
+
+@pytest.fixture()
+def dotdot_through_a_directory_link(
+    companion_url: str, auth_headers: dict[str, str], ha_url: str, ha_token: str, _ha_ready: None
+) -> Any:
+    original = _read_config_file(companion_url, auth_headers, "configuration.yaml")
+    assert original is not None
+    _seed(
+        {
+            f"{DD_REAL}/a/hactl_incdd_autos.yaml": "- " + _dd_leaf("hactl_incdd_physical").replace("\n", "\n  "),
+            "hactl_incdd_autos.yaml": "- " + _dd_leaf("hactl_incdd_lexical").replace("\n", "\n  "),
+            f"{DD_REAL}/a/b/s.yaml": "- !include ../hactl_incdd_one.yaml\n- !include ../../hactl_incdd_two.yaml\n",
+            f"{DD_REAL}/a/hactl_incdd_one.yaml": _dd_leaf("hactl_incdd_one_physical"),
+            "hactl_incdd_one.yaml": _dd_leaf("hactl_incdd_one_lexical"),
+            f"{DD_REAL}/hactl_incdd_two.yaml": _dd_leaf("hactl_incdd_two_physical"),
+            DD_VIEW: f"autos: !include {DD_LINK}/../hactl_incdd_autos.yaml\nchain: !include {DD_LINK}/s.yaml\n",
+        }
+    )
+    subprocess.run(
+        ["docker", "compose", "-f", COMPOSE_FILE, "exec", "-T", "companion", "python3", "-"],
+        input=f"import os\nos.symlink('{DD_REAL}/a/b', '/config/{DD_LINK}')\n",
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    wiring = (
+        f"\nautomation hactlincdd: !include {DD_LINK}/../hactl_incdd_autos.yaml\n"
+        f"automation hactlincdd2: !include {DD_LINK}/s.yaml\n"
+    )
+    try:
+        r = _write_config_file(companion_url, auth_headers, "configuration.yaml", original.rstrip("\n") + wiring)
+        assert r.status_code == 200, f"HA rejected the probe wiring: {r.text}"
+        _reload(ha_url, ha_token, "automation")
+        yield
+    finally:
+        _write_config_file(companion_url, auth_headers, "configuration.yaml", original)
+        subprocess.run(
+            ["docker", "compose", "-f", COMPOSE_FILE, "exec", "-T", "companion", "python3", "-"],
+            input=(
+                "import os, shutil\n"
+                f"os.unlink('/config/{DD_LINK}')\n"
+                f"shutil.rmtree('/config/{DD_REAL}', ignore_errors=True)\n"
+                "for f in ('hactl_incdd_autos.yaml', 'hactl_incdd_one.yaml', "
+                f"'{DD_VIEW}'):\n    os.remove('/config/' + f)\n"
+            ),
+            text=True,
+            check=True,
+            timeout=60,
+        )
+        _reload(ha_url, ha_token, "automation")
+
+
+@pytest.mark.usefixtures("dotdot_through_a_directory_link")
+class TestDotDotThroughADirectoryLinkMatchesHomeAssistant:
+    def test_dotdot_is_resolved_after_the_link_is_followed(
+        self, companion_url: str, auth_headers: dict[str, str], ha_url: str, ha_token: str
+    ) -> None:
+        """HA's answer first, then every walk's: ref scan, the resolver, the automation list."""
+        ha = {
+            slug: _entity_is_live(ha_url, ha_token, f"automation.{slug}")
+            for slug in (
+                "hactl_incdd_physical",
+                "hactl_incdd_lexical",
+                "hactl_incdd_one_physical",
+                "hactl_incdd_one_lexical",
+                "hactl_incdd_two_physical",
+            )
+        }
+        assert ha == {
+            "hactl_incdd_physical": True,
+            "hactl_incdd_lexical": False,
+            "hactl_incdd_one_physical": True,
+            "hactl_incdd_one_lexical": False,
+            "hactl_incdd_two_physical": True,
+        }, f"HA did not resolve `link/..` through the link: {ha}"
+
+        r = requests.get(f"{companion_url}/v1/ref/scan", params={"target": DD_TOKEN}, headers=auth_headers, timeout=30)
+        assert r.status_code == 200, r.text
+        assert {hit["location"] for hit in r.json()["hits"]} == {
+            f"{DD_REAL}/a/hactl_incdd_autos.yaml",
+            f"{DD_REAL}/a/hactl_incdd_one.yaml",
+            f"{DD_REAL}/hactl_incdd_two.yaml",
+        }
+
+        r = requests.get(
+            f"{companion_url}/v1/config/file",
+            params={"path": DD_VIEW, "resolve": "true"},
+            headers=auth_headers,
+            timeout=15,
+        )
+        assert r.status_code == 200, r.text
+        resolved = YAML(typ="safe").load(StringIO(r.json()["content"]))
+        assert [item["id"] for item in resolved["autos"]] == ["hactl_incdd_physical"]
+        assert [item["id"] for item in resolved["chain"]] == ["hactl_incdd_one_physical", "hactl_incdd_two_physical"]
+
+        r = requests.get(f"{companion_url}/v1/config/automations", headers=auth_headers, timeout=15)
+        assert r.status_code == 200, r.text
+        ids = {a["id"] for a in r.json()["automations"]}
+        assert "hactl_incdd_physical" in ids
+        assert "hactl_incdd_lexical" not in ids
+
+
+# ---------------------------------------------------------------------------
+# A directory member that is secrets.yaml under another name (P3-1 of the #196 review)
+# ---------------------------------------------------------------------------
+
+SEC_DIR = "hactl_incsec"
+
+
+@pytest.fixture()
+def secrets_by_another_name(
+    companion_url: str, auth_headers: dict[str, str], ha_url: str, ha_token: str, _ha_ready: None
+) -> Any:
+    original = _read_config_file(companion_url, auth_headers, "configuration.yaml")
+    assert original is not None
+    _seed(
+        {
+            f"{SEC_DIR}/a.yaml": _automation("hactl_incsec_plain"),
+            f"{SEC_DIR}/secrets.yaml": _automation("hactl_incsec_secret"),
+            VIEW_FILE: f"automation hactlincsec: !include_dir_merge_list {SEC_DIR}\n",
+        }
+    )
+    subprocess.run(
+        ["docker", "compose", "-f", COMPOSE_FILE, "exec", "-T", "companion", "python3", "-"],
+        input=f"import os\nos.symlink('secrets.yaml', '/config/{SEC_DIR}/z_link.yaml')\n",
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    wiring = f"\nautomation hactlincsec: !include_dir_merge_list {SEC_DIR}\n"
+    try:
+        r = _write_config_file(companion_url, auth_headers, "configuration.yaml", original.rstrip("\n") + wiring)
+        assert r.status_code == 200, f"HA rejected the probe wiring: {r.text}"
+        _reload(ha_url, ha_token, "automation")
+        yield
+    finally:
+        _write_config_file(companion_url, auth_headers, "configuration.yaml", original)
+        _remove(SEC_DIR)
+        _seed({VIEW_FILE: "{}\n"})
+        _reload(ha_url, ha_token, "automation")
+
+
+@pytest.mark.usefixtures("secrets_by_another_name")
+class TestSecretsUnderAnotherNameMatchesHomeAssistant:
+    def test_home_assistant_loads_it_and_the_companion_leaves_it_out_without_failing(
+        self, companion_url: str, auth_headers: dict[str, str], ha_url: str, ha_token: str
+    ) -> None:
+        """HA skips the listed name `secrets.yaml` only; `z_link.yaml` is loaded. The companion may not read
+        it (C-3), so it leaves that member out, and the rest of the read still answers."""
+        assert _entity_is_live(ha_url, ha_token, "automation.hactl_incsec_plain")
+        assert _entity_is_live(ha_url, ha_token, "automation.hactl_incsec_secret"), (
+            "HA did not load secrets.yaml through a member link: it filters by the real name, not the listed one"
+        )
+
+        view = _companion_view(companion_url, auth_headers)
+        ids = [a["id"] for a in view["automation hactlincsec"]]
+        assert ids == ["hactl_incsec_plain"]

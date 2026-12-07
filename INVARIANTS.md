@@ -1004,27 +1004,37 @@ the load graph and mounts behind `config rm` / `block rm`, the
 `config file?resolve=true` resolver, the C-15 domain read and `ent related`'s
 automation attribution. An include is joined to the directory of the name the
 chain used, not the real file's (a symlinked includer), and a directory
-include never loads `secrets.yaml`; both were observed in Home Assistant, not
-assumed. Where readers differ on purpose, the difference is a parameter of the
+include never loads a member listed as `secrets.yaml`; both were observed in
+Home Assistant, not assumed. The joined path is never normalized: `..` behind a
+directory symlink is the parent of where the link points, as the kernel
+resolves it (observed), and confinement checks that same path. A member that
+is `secrets.yaml` under another name is loaded by HA but refused by the path
+guard (C-3): readers record it as skipped rather than fail the whole read. Where readers differ on purpose, the difference is a parameter of the
 one walk: `once` (each file once, or once per mount), `parse` (the plain
 loader for the load graph, since HA refuses a tagged merge key; the
 merge-tolerant one for search) and the observer (what a skipped or followed
 include records).
 
 - Enforced by: `tests/test_includes.py` (every reader against one fixture with
-  every tag, a symlinked includer, a hidden and a `secrets.yaml` member: same
-  files, same resolved content; `entry_kind` table;
+  every tag, a symlinked includer, a directory symlink with `..` one and two
+  levels up, hidden files and directories, a `.yml` member, a target outside
+  the config directory, a cycle, a `secrets.yaml` member and a member linked
+  to one: same files, same resolved content; `entry_kind` table;
   `::test_no_module_but_includes_spells_a_directory_include_tag`, a
-  token scan of `src/companion` proven red by a planted copy),
+  token scan of `src/companion` — equal to or starting like a directory tag —
+  proven red by planted copies),
   `tests/integration/test_include_dir_oracle.py` (the rules asked of a live
   Home Assistant: `sub/secrets.yaml` not loaded;
-  `TestIncludeContextMatchesHomeAssistant`)
+  `TestIncludeContextMatchesHomeAssistant`,
+  `TestDotDotThroughADirectoryLinkMatchesHomeAssistant`,
+  `TestSecretsUnderAnotherNameMatchesHomeAssistant`)
 
 ## C-24 — Routes depend on the core, never the other way, and never on each other
 
 `companion.routes.*` may import any core module; no core module imports a
-route module (only `server` registers them); route modules never import each
-other; `companion.domains`, which holds every domain name, conventional file
+route module (only `server` registers them), and nothing but the entry point
+imports `server` — its exemption would otherwise also cover a core → `server`
+→ routes chain; route modules never import each other; `companion.domains`, which holds every domain name, conventional file
 and shape the routes and the core share, imports nothing from the package.
 `RouteDef` is defined once, in `companion.routes` (D-29). A name two route
 modules need goes to a core module or to `domains`, which is how
@@ -1033,7 +1043,7 @@ route modules were removed.
 
 - Enforced by: `.importlinter`, run by `make lint` and the CI lint job
   (`lint-imports`), and `tests/test_layering.py` (the tree keeps the contract;
-  each of the three contracts goes red on a copy with one forbidden import
+  each of the four contracts goes red on a copy with one forbidden import
   planted, two of them the imports D-29 removed)
 
 ---

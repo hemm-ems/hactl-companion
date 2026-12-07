@@ -353,7 +353,8 @@ def _follow(base: str | Path, where: str, tag: str, target: str, context: str, *
             f"leaving those entries out would report a partial view as the whole."
         )
         raise UnresolvedWiringError(msg) from exc
-    return os.path.normpath(os.path.join(context, target))
+    # As written, not normalized: `link/..` is resolved through the link (D-28).
+    return os.path.join(context, target)
 
 
 def _real(path: str) -> Path:

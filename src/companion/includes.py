@@ -405,7 +405,9 @@ def walk(
 
         context = os.path.dirname(visit.lexical)
         for path, tag, raw in include_nodes(tree):
-            target = os.path.normpath(os.path.join(context, raw))
+            # Joined as written, never normalized: `link/..` is the parent of where the
+            # link points, which the kernel resolves and a string rewrite would not (D-28).
+            target = os.path.join(context, raw)
             if inside(root, target) is None:
                 log.outside(target, directory=TAG_RULES[tag].directory)
                 continue

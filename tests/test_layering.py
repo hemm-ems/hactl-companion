@@ -62,6 +62,8 @@ def test_the_tree_keeps_the_contract() -> None:
             "Route modules never import each other",
         ),
         ("domains.py", "import companion.includes as _planted\n", "domains imports nothing from companion"),
+        # core -> server -> routes: the server's exemption from the first contract would hide it.
+        ("wiring.py", "import companion.server as _planted\n", "Only the entry point imports the server"),
     ],
 )
 def test_a_planted_import_breaks_the_contract(tmp_path: Path, module: str, planted: str, contract: str) -> None:

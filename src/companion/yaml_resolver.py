@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -253,13 +254,25 @@ def _represent_preserved_tag(representer: RoundTripRepresenter, data: PreservedT
 RoundTripRepresenter.add_representer(PreservedTag, _represent_preserved_tag)
 
 
+#: What :meth:`YamlResolver._read` answers for a directory member it skipped.
+_SKIPPED = object()
+
+
 class YamlResolver:
     """Resolves HA YAML !include directives, returning complete content."""
 
-    def __init__(self, base_path: str | Path) -> None:
+    def __init__(self, base_path: str | Path, *, lenient: bool = False) -> None:
+        """``lenient``: an include that cannot be read is skipped and recorded instead of failing the load.
+
+        For a reader that wants what it can get (``ent related``): one bad include
+        must not cost it every other file. The skips are in :attr:`skipped`.
+        """
         self._base = Path(base_path).resolve()
         self._yaml = round_trip_yaml()
         self._yaml.preserve_quotes = True
+        self._lenient = lenient
+        #: Config-relative locations of the includes left out of the last load, in order.
+        self.skipped: list[str] = []
 
     def _check_path(self, path: Path) -> Path:
         """Validate path is within base and not denied; return the confined path.
@@ -288,6 +301,7 @@ class YamlResolver:
             return self._parse(target, target)
 
         visited: set[str] = set()
+        self.skipped = []
         return self._resolve_file(self._base / rel_path, visited)
 
     def _location(self, path: Path) -> str:
@@ -404,11 +418,21 @@ class YamlResolver:
 
     def _include_file(self, path: Path, visited: set[str]) -> Any:
         """Resolve !include <path> — inline file content."""
-        resolved = self._check_path(path)
-        if not resolved.is_file():
-            msg = f"Included file not found: {path}"
-            raise FileNotFoundError(msg)
-        return self._resolve_file(path, visited)
+        return self._read(path, visited, None)
+
+    def _read(self, path: Path, visited: set[str], absent: Any) -> Any:
+        """One included file, resolved; ``absent`` if it is skipped (lenient only, recorded)."""
+        try:
+            resolved = self._check_path(path)
+            if not resolved.is_file():
+                msg = f"Included file not found: {path}"
+                raise FileNotFoundError(msg)
+            return self._resolve_file(path, visited)
+        except (PermissionError, ValueError, FileNotFoundError, CircularIncludeError):
+            if not self._lenient:
+                raise
+            self.skipped.append(self._location(path))
+            return absent
 
     def _members(self, dir_path: Path) -> list[Path]:
         """The files a directory include of ``dir_path`` loads, as the chain names them (D-28).
@@ -419,23 +443,34 @@ class YamlResolver:
         """
         if not self._check_path(dir_path).is_dir():
             return []
-        return [Path(member) for member in dir_members(str(dir_path), str(self._base))]
+        members: list[Path] = []
+        for member in dir_members(str(dir_path), str(self._base)):
+            # Listed under another name, `secrets.yaml` is a member Home Assistant
+            # loads (it skips the listed name only) and the path guard will not read
+            # (C-3). It is left out and recorded, as the old listing left it out;
+            # refusing the whole read for it would hide every other file.
+            if is_denied_path(Path(os.path.realpath(member)), self._base):
+                self.skipped.append(self._location(Path(member)))
+                continue
+            members.append(Path(member))
+        return members
 
     def _include_dir_named(self, dir_path: Path, visited: set[str]) -> dict[str, Any]:
         """Resolve !include_dir_named <dir> — files become named dict entries."""
         result: dict[str, Any] = {}
         for f in self._members(dir_path):
-            name = f.stem
-            content = self._resolve_file(f, visited)
-            result[name] = content
+            content = self._read(f, visited, _SKIPPED)
+            if content is not _SKIPPED:
+                result[f.stem] = content
         return result
 
     def _include_dir_list(self, dir_path: Path, visited: set[str]) -> list[Any]:
         """Resolve !include_dir_list <dir> — files become list items."""
         result: list[Any] = []
         for f in self._members(dir_path):
-            content = self._resolve_file(f, visited)
-            result.append(content)
+            content = self._read(f, visited, _SKIPPED)
+            if content is not _SKIPPED:
+                result.append(content)
         return result
 
     def _include_dir_merge_list(self, dir_path: Path, visited: set[str]) -> list[Any]:
@@ -449,7 +484,7 @@ class YamlResolver:
         """
         result: list[Any] = []
         for f in self._members(dir_path):
-            content = self._resolve_file(f, visited)
+            content = self._read(f, visited, _SKIPPED)
             # A file holding anything but a list contributes nothing: HA's
             # loader drops it (tests/integration/test_include_dir_oracle.py
             # — a single automation written as a mapping was not loaded).
@@ -468,7 +503,7 @@ class YamlResolver:
         """
         result: dict[str, Any] = {}
         for f in self._members(dir_path):
-            content = self._resolve_file(f, visited)
+            content = self._read(f, visited, _SKIPPED)
             if isinstance(content, dict):
                 result.update(content)
         return result

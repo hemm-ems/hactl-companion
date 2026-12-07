@@ -274,3 +274,23 @@ async def test_listing_survives_a_link_loop(client: TestClient, auth_headers: di
     files = await _listed(client, auth_headers)
 
     assert [f for f in files if f.startswith("loop/")] == ["loop/b.yaml"]
+
+
+async def test_resolve_leaves_out_a_member_that_is_secrets_under_another_name(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path
+) -> None:
+    """`grp/z_link.yaml -> secrets.yaml`: Home Assistant loads it (it skips the listed NAME
+    `secrets.yaml` only); the path guard will not read it. Left out, not a 403 for the whole file."""
+    (config_dir / "grp").mkdir()
+    (config_dir / "grp" / "a.yaml").write_text("x: 1\n", encoding="utf-8")
+    (config_dir / "grp" / "secrets.yaml").write_text("k: hunter2\n", encoding="utf-8")
+    (config_dir / "grp" / "z_link.yaml").symlink_to("secrets.yaml")
+    (config_dir / "view.yaml").write_text("g: !include_dir_named grp\n", encoding="utf-8")
+
+    resp = await client.get("/v1/config/file?path=view.yaml&resolve=true", headers=auth_headers)
+
+    assert resp.status == 200, await resp.text()
+    content = (await resp.json())["content"]
+    assert "a:" in content
+    assert "z_link" not in content
+    assert "hunter2" not in content

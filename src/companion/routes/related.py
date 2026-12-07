@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import unicodedata
 from collections import defaultdict
@@ -18,6 +19,8 @@ from companion.params import parse_bool_param
 from companion.refscan import iter_config_trees, render_path, scan_tree_for_literal
 from companion.routes import RouteDef
 from companion.yaml_resolver import CircularIncludeError, YamlResolver
+
+logger = logging.getLogger(__name__)
 
 # Relationship name for "this automation's config mentions the entity". Distinct
 # from `yaml-reference` (an entity that merely co-occurs in the same YAML node),
@@ -242,10 +245,16 @@ class RelatedGraph:
         config = self._base / "configuration.yaml"
         if not config.is_file():
             return
+        # Lenient: an include it cannot read is left out, so one bad file (a member
+        # symlinked to secrets.yaml, a target outside the config directory) costs
+        # only its own relations, not every YAML relation in the config.
+        resolver = YamlResolver(self._base, lenient=True)
         try:
-            data = YamlResolver(self._base).load("configuration.yaml", resolve=True)
+            data = resolver.load("configuration.yaml", resolve=True)
         except (FileNotFoundError, PermissionError, ValueError, CircularIncludeError):
             return
+        if resolver.skipped:
+            logger.info("ent related: YAML includes left out: %s", ", ".join(resolver.skipped))
         self.yaml_entity_refs.update(_yaml_entity_pairs(data, self.entity_ids))
 
 
