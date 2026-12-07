@@ -57,8 +57,12 @@ class NotWiredError(Exception):
     """Home Assistant does not read the file this domain would be written to.
 
     Carries a message naming what was found and what to do about it; routes
-    surface it verbatim in the C-8 error envelope.
+    surface ``reason`` in the C-8 error envelope.
     """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 def _tag_of(node: Any) -> str | None:
@@ -262,7 +266,13 @@ class UnresolvedWiringError(Exception):
     Raised only by a strict read. The message names the key, the tag and the
     reason; a route answers it with 409 rather than reading a fallback file Home
     Assistant does not load, or a partial view that silently leaves entries out.
+    The answer is built from ``reason``, never ``str(exc)`` (CodeQL
+    py/stack-trace-exposure).
     """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 class DomainFile:
@@ -338,7 +348,7 @@ def _follow(base: str | Path, where: str, tag: str, target: str, *, strict: bool
         if not strict:
             return None
         msg = (
-            f"{where} through '{tag} {target}', which this route does not follow: {exc}. Reading the rest and "
+            f"{where} through '{tag} {target}', which this route does not follow: {exc.reason}. Reading the rest and "
             f"leaving those entries out would report a partial view as the whole."
         )
         raise UnresolvedWiringError(msg) from exc
@@ -587,7 +597,7 @@ def load_domain(base: str | Path, domain: str, conventional_file: str, shape: ty
     try:
         files = readable_domain_files(base, domain, conventional_file, strict=True, list_entries=shape is list)
     except UnresolvedWiringError as exc:
-        raise web.HTTPConflict(text=str(exc)) from exc
+        raise web.HTTPConflict(text=exc.reason) from exc
 
     loaded: list[LoadedFile] = []
     for entry in files:
