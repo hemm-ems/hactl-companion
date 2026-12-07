@@ -156,7 +156,7 @@ async def test_a_helper_in_a_merge_dir_member_is_still_writable(
     _layout(config_dir, MERGE_DIR)
 
     resp = await client.put(
-        "/v1/config/helper?id=outdoor_temp&domain=input_number&dry_run=false",
+        "/v1/config/helper?id=outdoor_temp&domain=input_number",  # PUT helper has no dry run: it applies
         headers=auth_headers,
         data="outdoor_temp:\n  name: Renamed\n  min: -20\n  max: 45\n",
     )

@@ -22,7 +22,14 @@ header never bypasses auth on its own — only requests provably originating
 from the Supervisor ingress proxy IP (`INGRESS_PROXY_IPS`) may skip the
 token.
 
-- Enforced by: `tests/test_invariants.py` (missing/wrong/spoofed, all routes)
+The source address is the socket peer (`request.remote`) and nothing else.
+`X-Forwarded-For`, `Forwarded` and `X-Real-IP` are written by the client like
+any other header, and nothing in front of the companion strips them, so a
+request claiming to come *through* the proxy is not a request *from* it.
+
+- Enforced by: `tests/test_invariants.py` (missing/wrong/spoofed, all routes;
+  `::test_forwarded_address_spoof_rejected` sends the ingress header with each
+  forwarding header naming a trusted proxy IP, on every route)
 - Edge cases: `tests/test_auth.py` (trusted-proxy bypass, exemption behavior)
 
 ## C-2 — Fail closed without a configured token
@@ -110,6 +117,21 @@ never opened.
   `::test_the_path_guard_still_refuses_storage_to_the_config_walk`,
   `::test_build_cache_and_secrets_are_never_opened`,
   `::test_esphome_symlinked_out_of_the_config_dir_is_refused`
+
+Amended 2026-12-06 (hactl-companion #188): a refused file is not read for any
+purpose, a cost shortcut included. The `ref scan` walk skipped parsing a file
+whose raw text could not hold the target, and read the text to decide that
+*before* the path guard ran; an `!include`d `secrets.yaml` then showed up in
+`skipped` when it held the target and not otherwise, which answers "does the
+secret contain X" one guess at a time. The guard now runs first, and a refused
+file is reported `unreadable` whatever it holds. `GET /v1/config/files` lists
+exactly the paths `GET /v1/config/file` would serve: a symlink is followed only
+when it resolves inside the config directory and outside the refused paths,
+and a directory on the current descent is not entered twice (D-22).
+
+- Enforced by: `tests/test_refscan_skipped.py::test_a_refused_file_is_not_an_oracle_for_the_target`,
+  `tests/test_config.py::test_listing_never_follows_a_link_out_of_the_config_dir`,
+  `::test_listing_follows_a_link_that_stays_inside`, `::test_listing_survives_a_link_loop`
 
 ## C-4 — Dry-run is the default wherever it is offered
 
@@ -257,16 +279,53 @@ and never hand-edited. Every registered route has a spec entry and vice
 versa; responses carry no undocumented fields; every query parameter a
 handler reads is declared.
 
+**The API is additive-only, and unknown query parameters are refused** (D-19).
+A released route, query parameter or response field is never removed, renamed
+or retyped, and a parameter's default never changes meaning; new behaviour
+arrives as something new. A query parameter the route does not declare is a
+400 that names it and the route's accepted ones, decided in one middleware
+from `ENDPOINT_META`, so a newer client's new flag sent to this companion fails
+loudly instead of quietly getting the default action (an older companion
+answered `DELETE /v1/config/helper?preview=true` by deleting).
+
+The "every parameter a handler reads is declared" check parses the source of
+every module the app registers routes from (the module list is read off the
+router, never hand-kept) and sees each way a handler reads a parameter:
+`request.query.get("x")`, `request.query["x"]`, `"x" in request.query` and
+`parse_bool_param(request, "x", ...)`. With the refusal on, an undeclared read
+would be a parameter no caller can send.
+
 - Enforced by: `tests/test_openapi.py` (route↔spec completeness, committed
   YAML matches generator), `tests/test_spec_conformance.py` (field-granular
-  responses, query params)
+  responses; `::test_handler_query_params_are_specced` and
+  `::test_query_param_gate_sees_every_read_form`, which plants an undeclared
+  read of each form and proves the check fails),
+  `tests/test_invariants.py::test_undeclared_query_param_refused`,
+  `::test_declared_query_params_are_not_refused` (all routes)
 
 ## C-8 — Errors are JSON envelopes
 
 All 4xx/5xx responses are `{"error": {"code", "message"}}` with a JSON
-content type, so hactl never has to scrape HTML or plain text.
+content type, so hactl never has to scrape HTML or plain text. That includes
+an exception no handler caught: it is a 500 envelope naming the exception's
+class, never its text, with the traceback in the log (D-23).
 
-- Enforced by: `tests/test_auth.py::test_error_responses_use_json_envelope`
+A config file the companion cannot read as config is the server's data, not a
+server fault, and answers **422** on every route, not only on
+`GET /v1/config/file` (D-13, D-23): not valid YAML, includes that form a cycle,
+or a fixed-shape file (`automations.yaml`, `scripts.yaml`, `template.yaml`, a
+helper file) whose top level is the wrong type. hactl retries an idempotent
+5xx three times, and a file does not parse differently the second time. The
+mapping lives in middleware, so a new route inherits it.
+
+- Enforced by: `tests/test_error_envelope.py` — every route in `ENDPOINT_META`
+  is driven with its conformance probes against a config whose YAML files are
+  all malformed, and again with every file the wrong top-level type: no
+  answer is a 5xx and every error is the envelope. Every fixed-file entry
+  route, with only its own file broken, answers 422 (a create whose
+  `configuration.yaml` cannot be read refuses earlier, with C-10's 400). An
+  exception escaping a handler is a 500 envelope naming only its class.
+  `tests/test_auth.py::test_error_responses_use_json_envelope` (401, 400)
 
 ## C-9 — The related-graph is reconciled against HA's own answer
 

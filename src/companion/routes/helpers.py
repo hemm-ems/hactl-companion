@@ -19,6 +19,7 @@ from aiohttp import web
 from ruamel.yaml import YAML
 
 from companion import core_api, registry
+from companion.config_errors import ConfigShapeError, config_location, parse_config
 from companion.params import parse_bool_param
 from companion.surgical import Edit, read_source, save_entry, write_fields
 from companion.wiring import DomainFile, readable_domain_files, require_wired_target, wired_target_or_default
@@ -113,13 +114,14 @@ def _load_helpers_from(base: str, target: Path, key_path: tuple[str, ...] = ()) 
     if not target.is_file():
         return {}, ""
     source = read_source(base, target)
-    data = yaml.load(StringIO(source))
+    location = config_location(base, target)
+    data = parse_config(yaml, source, location)  # a YAML error is a 422 naming the file (D-23)
     if data is None:
         data = {}
     if key_path:
         return _in_file(data if isinstance(data, dict) else None, key_path), source
     if not isinstance(data, dict):
-        raise web.HTTPInternalServerError(text=f"{target.name} must be a top-level mapping")
+        raise ConfigShapeError(location, "mapping")
     return data, source
 
 

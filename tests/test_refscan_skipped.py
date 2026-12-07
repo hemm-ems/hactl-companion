@@ -380,6 +380,36 @@ def test_a_file_the_prefilter_proves_irrelevant_is_not_a_skip(config_dir: Path) 
     assert skipped.files() == []
 
 
+@pytest.mark.parametrize(
+    ("include", "secret"),
+    [
+        pytest.param("secrets.yaml", "api_key: hunter2\n", id="secrets.yaml"),
+        pytest.param(".storage/core.config_entries", '{"data": {"password": "hunter2"}}\n', id="storage"),
+    ],
+)
+async def test_a_refused_file_is_not_an_oracle_for_the_target(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path, include: str, secret: str
+) -> None:
+    """C-3 (hactl-companion #188): what a refused file holds never changes the answer.
+
+    The prefilter read a file's raw text to rule it out *before* the path guard
+    ran. A refused file holding the target was then parsed, refused and named in
+    `skipped`; one without it was silently dropped, so `skipped` answered "does
+    the secret contain this string" one guess at a time. The guard runs first
+    now, and the refused file is `unreadable` for a hit and a miss alike.
+    """
+    _only_config(config_dir, f"homeassistant:\n  name: x\nsensor: !include {include}\n")
+    _write(config_dir, include, secret)
+
+    hit = await client.get("/v1/ref/scan?target=hunter2", headers=auth_headers)
+    miss = await client.get("/v1/ref/scan?target=zzzz9", headers=auth_headers)
+
+    assert hit.status == miss.status == 200
+    hit_body, miss_body = await hit.json(), await miss.json()
+    assert hit_body.get("skipped") == miss_body.get("skipped") == [{"location": include, "reason": "unreadable"}]
+    assert hit_body["hits"] == miss_body["hits"] == []
+
+
 # ---------------------------------------------------------------------------
 # The record itself
 # ---------------------------------------------------------------------------

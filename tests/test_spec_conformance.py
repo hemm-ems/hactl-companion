@@ -29,9 +29,10 @@ the file) — the check that would have caught the P2-2/-3/-4 drift.
 
 from __future__ import annotations
 
+import ast
+import inspect
 import logging
 import os
-import re
 import shutil
 import time
 from collections.abc import Callable, Mapping
@@ -48,18 +49,9 @@ from companion.backups import BACKUP_DIRNAME
 from companion.openapi import ENDPOINT_META
 from companion.routes import (
     automations,
-    config,
-    helpers,
-    logs,
-    refgrep,
-    refscan,
-    related,
-    scripts,
-    status,
-    templates,
     wireguard,
-    wiring,
 )
+from companion.server import create_app
 from tests.conftest import FIXTURES_DIR
 from tests.refsources_fixture import seed_all as seed_ref_sources
 from tests.related_fixture import SOURCE_ENTITY_ID, seed_related_fixture
@@ -1029,37 +1021,178 @@ async def test_route_response_conformance(
 # ---------------------------------------------------------------------------
 # Static: every query param a handler reads must be declared in the spec
 # ---------------------------------------------------------------------------
-
-_QUERY_READ_RE = re.compile(r"request\.query(?:\.get\(|\[)\s*[\"']([a-zA-Z_]+)[\"']")
-
-_ROUTE_MODULES = [
-    config,
-    related,
-    refscan,
-    refgrep,
-    templates,
-    scripts,
-    automations,
-    helpers,
-    status,
-    logs,
-    wireguard,
-    wiring,
-]
+#
+# Parsed, not grepped (hactl-companion #188). The regex this replaces saw only
+# `request.query.get("x")` and `request.query["x"]`, so a planted
+# `parse_bool_param(request, "bogus_flag", ...)` passed, and its module list was
+# hand-kept. With D-19's refusal on, an undeclared read is a parameter no caller
+# can send: the handler's branch for it is dead, and nothing would say so.
+#
+# Per handler, not per module: a read counts against the route whose handler
+# (or a function of the same module it calls, transitively) performs it. And
+# fail-closed: a `.query` access in a form the gate does not recognise is
+# itself a failure, so a new way of reading a parameter cannot slip past.
 
 
-@pytest.mark.parametrize("module", _ROUTE_MODULES, ids=lambda m: m.__name__.rsplit(".", 1)[-1])
-def test_handler_query_params_are_specced(module: Any) -> None:
-    """Every request.query key a route module reads is declared for one of its endpoints."""
-    src = Path(module.__file__).read_text(encoding="utf-8")
-    read_params = set(_QUERY_READ_RE.findall(src))
+@dataclass
+class QueryReads:
+    """What one function reads from the query string, and the `.query` accesses no rule recognised."""
 
-    specced: set[str] = set()
-    for route_def in module.routes:
-        meta = ENDPOINT_META.get((route_def.method, route_def.path), {})
-        for param in meta.get("parameters", []):
-            if param.get("in") == "query":
-                specced.add(param["name"])
+    names: set[str] = field(default_factory=set)
+    unrecognized: list[int] = field(default_factory=list)  # line numbers
 
-    missing = read_params - specced
-    assert not missing, f"{module.__name__} reads query params not in its spec: {sorted(missing)}"
+
+_QUERY_GETTERS = {"get", "getone", "getall"}
+
+
+def _is_query(node: ast.AST) -> bool:
+    return isinstance(node, ast.Attribute) and node.attr == "query"
+
+
+def _const_str(node: ast.AST) -> str | None:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _function_reads(func: ast.AST) -> tuple[QueryReads, set[str]]:
+    """Query reads in one function body, and the bare names it calls (for the module-local call graph)."""
+    reads = QueryReads()
+    accounted: set[int] = set()
+    calls: set[str] = set()
+    for node in ast.walk(func):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                calls.add(node.func.id)
+            callee = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", None)
+            if callee == "parse_bool_param":
+                name = _const_str(node.args[1]) if len(node.args) > 1 else None
+                if name is None:
+                    reads.unrecognized.append(node.lineno)
+                else:
+                    reads.names.add(name)
+            elif (
+                isinstance(node.func, ast.Attribute) and node.func.attr in _QUERY_GETTERS and _is_query(node.func.value)
+            ):
+                name = _const_str(node.args[0]) if node.args else None
+                if name is not None:
+                    reads.names.add(name)
+                    accounted.add(id(node.func.value))
+        elif isinstance(node, ast.Subscript) and _is_query(node.value):
+            name = _const_str(node.slice)
+            if name is not None:
+                reads.names.add(name)
+                accounted.add(id(node.value))
+        elif isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)):
+            name = _const_str(node.left)
+            if name is not None and _is_query(node.comparators[0]):
+                reads.names.add(name)
+                accounted.add(id(node.comparators[0]))
+    for node in ast.walk(func):
+        if _is_query(node) and id(node) not in accounted:
+            reads.unrecognized.append(node.lineno)
+    return reads, calls
+
+
+def handler_query_reads(source: str, handler: str) -> QueryReads:
+    """Every query parameter ``handler`` reads, itself or through module functions it calls."""
+    functions = {
+        node.name: node for node in ast.parse(source).body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    assert handler in functions, f"handler {handler} is not a module-level function of its module"
+    total = QueryReads()
+    seen: set[str] = set()
+    pending = [handler]
+    while pending:
+        name = pending.pop()
+        if name in seen or name not in functions:
+            continue
+        seen.add(name)
+        reads, calls = _function_reads(functions[name])
+        total.names |= reads.names
+        total.unrecognized += reads.unrecognized
+        pending.extend(calls)
+    return total
+
+
+def _registered_handlers() -> list[Any]:
+    """Every route the app registers, read off the router: no hand-kept module list."""
+    app = create_app(config_base_path=str(FIXTURES_DIR))
+    found = []
+    for route in app.router.routes():
+        resource = route.resource
+        if resource is None or route.method == "HEAD":
+            continue
+        handler = route.handler
+        found.append(pytest.param(route.method, resource.canonical, handler, id=f"{route.method} {resource.canonical}"))
+    assert found, "the router registered no routes"
+    return found
+
+
+def _declared_query(method: str, path: str) -> set[str]:
+    meta = ENDPOINT_META.get((method, path), {})
+    return {p["name"] for p in meta.get("parameters", []) if p.get("in") == "query"}
+
+
+@pytest.mark.parametrize(("method", "path", "handler"), _registered_handlers())
+def test_handler_query_params_are_specced(method: str, path: str, handler: Any) -> None:
+    """C-7: every query parameter a registered handler reads is declared for its route."""
+    module = inspect.getmodule(handler)
+    assert module is not None and module.__file__, f"{method} {path}: cannot locate the handler's module"
+    reads = handler_query_reads(Path(module.__file__).read_text(encoding="utf-8"), handler.__name__)
+    assert not reads.unrecognized, (
+        f"{method} {path}: {module.__name__} reads the query string in a form this gate does not recognise "
+        f'(lines {reads.unrecognized}) — read it as request.query.get("x") / parse_bool_param(request, "x", ...), '
+        f"or teach _function_reads the new form"
+    )
+    missing = reads.names - _declared_query(method, path)
+    assert not missing, f"{method} {path} reads query params not in its spec: {sorted(missing)}"
+
+
+_PLANTED = """
+from companion.params import parse_bool_param
+
+def _helper(request):
+    return request.query.get("via_helper")
+
+async def handler(request):
+    a = request.query.get("declared")
+    b = parse_bool_param(request, "bool_flag", default=False)
+    c = request.query["subscripted"]
+    d = "membership" in request.query
+    e = "negated" not in request.query
+    f = request.query.getall("multi")
+    return _helper(request)
+"""
+
+
+def test_query_param_gate_sees_every_read_form() -> None:
+    """The gate can fail: each read form, planted undeclared, is reported (review B: the regex missed four)."""
+    reads = handler_query_reads(_PLANTED, "handler")
+    assert reads.names == {"declared", "bool_flag", "subscripted", "membership", "negated", "multi", "via_helper"}
+    assert reads.unrecognized == []
+
+
+@pytest.mark.parametrize(
+    "planted",
+    [
+        "    keys = list(request.query)\n",
+        "    name = 'x'\n    v = request.query.get(name)\n",
+        "    v = parse_bool_param(request, NAME, default=False)\n",
+    ],
+    ids=["iteration", "computed-key", "computed-bool"],
+)
+def test_query_param_gate_refuses_a_read_it_cannot_name(planted: str) -> None:
+    """Fail-closed: a read whose key the gate cannot see is a failure, not a pass."""
+    source = f"async def handler(request):\n{planted}    return None\n"
+    assert handler_query_reads(source, "handler").unrecognized
+
+
+def test_query_param_gate_catches_the_planted_reviewer_mutation() -> None:
+    """Review B's exact plant: an undeclared parse_bool_param in GET /v1/config/automations passed the old regex."""
+    source = Path(automations.__file__).read_text(encoding="utf-8")
+    anchor = "async def get_automations(request: web.Request) -> web.Response:\n"
+    assert anchor in source, "the plant's anchor moved; update the test"
+    planted = source.replace(
+        anchor, anchor + '    _bogus = parse_bool_param(request, "bogus_flag", default=False)\n', 1
+    )
+    reads = handler_query_reads(planted, "get_automations")
+    assert "bogus_flag" in reads.names - _declared_query("GET", "/v1/config/automations")

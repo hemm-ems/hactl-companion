@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import pytest
 from aiohttp.test_utils import TestClient
 
 
@@ -210,3 +211,66 @@ async def test_storage_directory_never_listed(
     resp = await client.get("/v1/config/files", headers=auth_headers)
     data = await resp.json()
     assert not any(".storage" in f for f in data["files"])
+
+
+async def _listed(client: TestClient, auth_headers: dict[str, str]) -> list[str]:
+    resp = await client.get("/v1/config/files", headers=auth_headers)
+    assert resp.status == 200, await resp.text()
+    files: list[str] = (await resp.json())["files"]
+    return files
+
+
+async def test_listing_never_follows_a_link_out_of_the_config_dir(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """D-22: a directory or file symlinked out of /config is not listed, nor anything beneath it.
+
+    The read route refuses those paths (C-3), so listing them named files the
+    caller could not read, and named them from outside the config directory.
+    """
+    outside = tmp_path_factory.mktemp("outside")
+    (outside / "private_notes.yaml").write_text("x: 1\n", encoding="utf-8")
+    (config_dir / "ext").symlink_to(outside, target_is_directory=True)
+    (config_dir / "linked_notes.yaml").symlink_to(outside / "private_notes.yaml")
+    # Into a refused path: a name the guard does not see, a target it does.
+    (config_dir / "store").symlink_to(config_dir / ".storage", target_is_directory=True)
+    (config_dir / ".storage").mkdir(exist_ok=True)
+    (config_dir / ".storage" / "core.yaml").write_text("x: 1\n", encoding="utf-8")
+    (config_dir / "secret_alias.yaml").symlink_to(config_dir / "secrets.yaml")
+    (config_dir / "secrets.yaml").write_text("k: v\n", encoding="utf-8")
+
+    files = await _listed(client, auth_headers)
+
+    for refused in ("ext/private_notes.yaml", "linked_notes.yaml", "store/core.yaml", "secret_alias.yaml"):
+        assert refused not in files
+        read = await client.get(f"/v1/config/file?path={refused}&resolve=false", headers=auth_headers)
+        assert read.status in (400, 403), f"{refused}: the read route serves it ({read.status}), so it should be listed"
+
+
+async def test_listing_follows_a_link_that_stays_inside(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path
+) -> None:
+    """D-22: a link resolving inside /config is listed under its own name, which the read route serves."""
+    (config_dir / "real").mkdir()
+    (config_dir / "real" / "a.yaml").write_text("a: 1\n", encoding="utf-8")
+    (config_dir / "alias").symlink_to(config_dir / "real", target_is_directory=True)
+    (config_dir / "alias_a.yaml").symlink_to(config_dir / "real" / "a.yaml")
+
+    files = await _listed(client, auth_headers)
+
+    for name in ("real/a.yaml", "alias/a.yaml", "alias_a.yaml"):
+        assert name in files
+        read = await client.get(f"/v1/config/file?path={name}&resolve=false", headers=auth_headers)
+        assert read.status == 200, f"{name} is listed but the read route answers {read.status}"
+
+
+async def test_listing_survives_a_link_loop(client: TestClient, auth_headers: dict[str, str], config_dir: Path) -> None:
+    """D-22: a directory already on the descent is not entered again; each file appears once."""
+    (config_dir / "loop").mkdir()
+    (config_dir / "loop" / "b.yaml").write_text("b: 1\n", encoding="utf-8")
+    (config_dir / "loop" / "self").symlink_to(config_dir / "loop", target_is_directory=True)
+    (config_dir / "loop" / "root").symlink_to(config_dir, target_is_directory=True)
+
+    files = await _listed(client, auth_headers)
+
+    assert [f for f in files if f.startswith("loop/")] == ["loop/b.yaml"]

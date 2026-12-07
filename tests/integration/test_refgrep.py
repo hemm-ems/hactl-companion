@@ -242,10 +242,11 @@ class TestRefGrepLive:
                 "matched_value": "sensor.grepprobe_balkony_p_ac",
             }
         ]
-        # ref scan's raw-text prefilter drops a file that cannot hold the target
-        # unread and unrecorded (secrets.yaml here), exactly as before.
+        # ref scan's raw-text prefilter never runs on a refused file (C-3, hactl-companion
+        # #188): secrets.yaml is recorded unreadable whatever it holds, as on every walk,
+        # so `skipped` cannot answer whether the secret contains the target.
         assert all(entry in walked for entry in body.get("skipped", []))
-        assert {"location": "secrets.yaml", "reason": "unreadable"} not in body.get("skipped", [])
+        assert {"location": "secrets.yaml", "reason": "unreadable"} in body.get("skipped", [])
 
         partial = requests.get(
             f"{companion_url}/v1/ref/scan", params={"target": "grepprobe_balkony"}, headers=grep_probe, timeout=30
