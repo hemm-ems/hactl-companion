@@ -494,6 +494,29 @@ async def test_an_unparseable_configuration_is_422_not_the_conventional_file(
     assert _snapshot(tmp_path) == before
 
 
+@pytest.mark.parametrize("role", sorted(SWEPT_ROLES))
+@pytest.mark.parametrize("family_name", list(FAMILIES))
+async def test_a_configuration_that_is_not_utf8_is_422_not_500(
+    tmp_path: Path, layout_client: Callable[[dict[str, str]], Any], family_name: str, role: str
+) -> None:
+    """Review of #194: a Latin-1 byte in configuration.yaml was an unhandled UnicodeDecodeError, a 500 hactl retries."""
+    family = FAMILIES[family_name]
+    files = {
+        "configuration.yaml": f"{family.domain}: !include c15.yaml\n",
+        "c15.yaml": _dump(family.collection(PROBE)),
+        family.conventional: _dump(family.collection(PROBE)),
+    }
+    client = await layout_client(files)
+    (tmp_path / "configuration.yaml").write_bytes(f"# K\xfcche\n{family.domain}: !include c15.yaml\n".encode("latin-1"))
+    before = _snapshot(tmp_path)
+    method, path = _route(family_name, role)
+    resp = await _send(client, method, path, family, role)
+    text = await resp.text()
+    assert resp.status == 422, f"{role} answered {resp.status}: {text}"
+    assert "configuration.yaml" in text and "UTF-8" in text, text
+    assert _snapshot(tmp_path) == before
+
+
 CREATES: dict[str, tuple[dict[str, str], str]] = {
     "automations": ({}, f"id: {PROBE}\nalias: C15 New\ntrigger: []\naction: []\n"),
     "scripts": ({}, f"{PROBE}:\n  sequence: []\n"),

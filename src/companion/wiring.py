@@ -44,7 +44,7 @@ from ruamel.yaml.error import YAMLError
 from companion.config_errors import ConfigShapeError, config_location, parse_config
 from companion.pathguard import confine, is_denied_path, is_within
 from companion.surgical import read_source
-from companion.yaml_resolver import include_dir_files
+from companion.yaml_resolver import ConfigYamlError, include_dir_files
 
 yaml = YAML()
 yaml.preserve_quotes = True
@@ -457,7 +457,15 @@ def _read_configuration(base: str | Path) -> dict[str, Any] | None:
     config_path = _contained_path(base, CONFIGURATION_FILE)
     if not config_path.is_file():
         return None
-    data = parse_config(yaml, read_source(base, config_path), CONFIGURATION_FILE)
+    try:
+        source = read_source(base, config_path)
+    except UnicodeDecodeError as exc:
+        # Not text this service can parse; a 500 would be retried by hactl for a
+        # file that does not decode differently the second time (D-23).
+        raise ConfigYamlError(
+            CONFIGURATION_FILE, f"not UTF-8 text (byte {exc.start} cannot be decoded)", None, None
+        ) from exc
+    data = parse_config(yaml, source, CONFIGURATION_FILE)
     if data is None:
         return {}
     if not isinstance(data, dict):
