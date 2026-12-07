@@ -25,6 +25,7 @@ not create.
 from __future__ import annotations
 
 import asyncio
+import os
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
@@ -37,7 +38,7 @@ from companion import core_api
 from companion.config_errors import ConfigShapeError, config_location, parse_config
 from companion.params import parse_bool_param
 from companion.surgical import Edit, read_source, save_entry, write_fields
-from companion.wiring import require_wired_target, wired_target_or_default
+from companion.wiring import LoadedFile, load_domain, refuse_unwritable, require_wired_target
 
 yaml = YAML()
 yaml.preserve_quotes = True
@@ -88,13 +89,31 @@ class RouteDef:
     handler: object
 
 
-def _load_templates(base: str) -> tuple[list[Any], Path, str]:
-    """Load and parse the template file, returning (raw_data, target_path, source_text).
+def _load_everywhere(base: str) -> list[LoadedFile]:
+    """Every file holding template blocks, wherever Home Assistant reads them from (C-15, #189)."""
+    return load_domain(base, TEMPLATE_DOMAIN, TEMPLATE_FILE, list, yaml)
 
-    The file is whichever one ``configuration.yaml`` wires ``template:`` to,
-    falling back to the conventional name when that cannot be established.
-    """
-    return _load_templates_from(base, wired_target_or_default(base, TEMPLATE_DOMAIN, TEMPLATE_FILE))
+
+def _rel(base: str, path: Path) -> str:
+    return os.path.relpath(path.resolve(), Path(base).resolve())
+
+
+def _everywhere(base: str) -> list[tuple[LoadedFile, dict[str, Any]]]:
+    """Every template entity, paired with the file its block is in."""
+    return [(file, entity) for file in _load_everywhere(base) for entity in _extract_entities(file.entries)]
+
+
+def _locate(base: str, uid: str) -> tuple[LoadedFile, dict[str, Any]]:
+    """The entity with ``unique_id`` ``uid``: 404 if none, 409 naming the files if more than one."""
+    found = [(file, entity) for file, entity in _everywhere(base) if entity["unique_id"] == uid]
+    if not found:
+        raise web.HTTPNotFound(text=f"Template not found: {uid}")
+    if len(found) > 1:
+        listed = ", ".join(_rel(base, file.entry.path) for file, _entity in found)
+        raise web.HTTPConflict(
+            text=f"Template unique_id '{uid}' is declared more than once ({listed}); edit the one you mean directly."
+        )
+    return found[0]
 
 
 def _load_templates_from(base: str, target: Path) -> tuple[list[Any], Path, str]:
@@ -199,8 +218,7 @@ def _extract_entities(data: list[Any]) -> list[dict[str, Any]]:
 async def get_templates(request: web.Request) -> web.Response:
     """GET /v1/config/templates — list all template sensor definitions."""
     base = request.app["config_base_path"]
-    data, _target, _source = _load_templates(base)
-    entities = _extract_entities(data)
+    entities = [entity for _file, entity in _everywhere(base)]
     result = [
         {
             "unique_id": s["unique_id"],
@@ -227,18 +245,12 @@ async def get_template(request: web.Request) -> web.Response:
     if not uid:
         raise web.HTTPBadRequest(text="Missing id parameter")
 
-    data, _target, _source = _load_templates(base)
-    entities = _extract_entities(data)
-
-    for s in entities:
-        if s["unique_id"] == uid:
-            group = data[s["group_idx"]]
-            payload = group if s["trigger"] else group[s["domain"]][s["item_idx"]]
-            stream = StringIO()
-            yaml.dump(payload, stream)
-            return web.json_response({"unique_id": uid, "content": stream.getvalue(), "trigger": s["trigger"]})
-
-    raise web.HTTPNotFound(text=f"Template not found: {uid}")
+    file, s = _locate(base, uid)
+    group = file.entries[s["group_idx"]]
+    payload = group if s["trigger"] else group[s["domain"]][s["item_idx"]]
+    stream = StringIO()
+    yaml.dump(payload, stream)
+    return web.json_response({"unique_id": uid, "content": stream.getvalue(), "trigger": s["trigger"]})
 
 
 async def put_template(request: web.Request) -> web.Response:
@@ -270,34 +282,31 @@ async def put_template(request: web.Request) -> web.Response:
     if stray is not None:
         raise web.HTTPBadRequest(text=f"'{stray}' belongs at the block level, not inside an entity item")
 
-    data, target, source = _load_templates(base)
-    entities = _extract_entities(data)
+    file, s = _locate(base, uid)
+    refuse_unwritable(file.entry, base, f"Template '{uid}'", TEMPLATE_DOMAIN, TEMPLATE_FILE)
+    data = file.document
 
-    for s in entities:
-        if s["unique_id"] == uid:
-            if dry_run:
-                import difflib
+    if dry_run:
+        import difflib
 
-                old_stream = StringIO()
-                yaml.dump(data[s["group_idx"]][s["domain"]][s["item_idx"]], old_stream)
-                new_stream = StringIO()
-                yaml.dump(new_item, new_stream)
-                diff = "".join(
-                    difflib.unified_diff(
-                        old_stream.getvalue().splitlines(keepends=True),
-                        new_stream.getvalue().splitlines(keepends=True),
-                        fromfile=f"a/{uid}",
-                        tofile=f"b/{uid}",
-                    )
-                )
-                return web.json_response({"status": "dry_run", "diff": diff})
+        old_stream = StringIO()
+        yaml.dump(data[s["group_idx"]][s["domain"]][s["item_idx"]], old_stream)
+        new_stream = StringIO()
+        yaml.dump(new_item, new_stream)
+        diff = "".join(
+            difflib.unified_diff(
+                old_stream.getvalue().splitlines(keepends=True),
+                new_stream.getvalue().splitlines(keepends=True),
+                fromfile=f"a/{uid}",
+                tofile=f"b/{uid}",
+            )
+        )
+        return web.json_response({"status": "dry_run", "diff": diff})
 
-            data[s["group_idx"]][s["domain"]][s["item_idx"]] = new_item
-            surgical = save_entry(base, target, data, source, Edit("replace", s["group_idx"]), yaml)
-            reload = await core_api.reload_domain("template")
-            return web.json_response({"status": "applied", **write_fields(surgical), **core_api.reload_fields(reload)})
-
-    raise web.HTTPNotFound(text=f"Template not found: {uid}")
+    data[s["group_idx"]][s["domain"]][s["item_idx"]] = new_item
+    surgical = save_entry(base, file.entry.path, data, file.source, Edit("replace", s["group_idx"]), yaml)
+    reload = await core_api.reload_domain("template")
+    return web.json_response({"status": "applied", **write_fields(surgical), **core_api.reload_fields(reload)})
 
 
 async def post_template(request: web.Request) -> web.Response:
@@ -331,7 +340,8 @@ async def post_template(request: web.Request) -> web.Response:
     # never read — the entity simply never appears. Prove HA reads this file
     # before claiming to have created anything in it.
     data, target, source = _load_templates_from(base, require_wired_target(base, TEMPLATE_DOMAIN, TEMPLATE_FILE))
-    existing_ids = _all_unique_ids(data)
+    # unique_id is global across every file HA reads templates from (D-25).
+    existing_ids = _all_unique_ids(data) | {entity["unique_id"] for _file, entity in _everywhere(base)}
 
     if _is_block(new_item):
         entities, edit = _create_block(data, new_item, existing_ids)
@@ -526,28 +536,24 @@ async def delete_template(request: web.Request) -> web.Response:
     if not uid:
         raise web.HTTPBadRequest(text="Missing id parameter")
 
-    data, target, source = _load_templates(base)
-    entities = _extract_entities(data)
-
-    for s in entities:
-        if s["unique_id"] == uid:
-            group = data[s["group_idx"]]
-            del group[s["domain"]][s["item_idx"]]
-            # Drop the now-empty domain key.
-            if not group[s["domain"]]:
-                del group[s["domain"]]
-            # If no entity domains remain, drop the whole block — including any
-            # orphaned trigger/action, which HA would otherwise reject as an
-            # incomplete template configuration.
-            edit = Edit("replace", s["group_idx"])
-            if isinstance(group, dict) and not any(d in group for d in _ENTITY_DOMAINS):
-                data.pop(s["group_idx"])
-                edit = Edit("delete", s["group_idx"])
-            surgical = save_entry(base, target, data, source, edit, yaml)
-            reload = await core_api.reload_domain("template")
-            return web.json_response({"status": "deleted", **write_fields(surgical), **core_api.reload_fields(reload)})
-
-    raise web.HTTPNotFound(text=f"Template not found: {uid}")
+    file, s = _locate(base, uid)
+    refuse_unwritable(file.entry, base, f"Template '{uid}'", TEMPLATE_DOMAIN, TEMPLATE_FILE)
+    data = file.document
+    group = data[s["group_idx"]]
+    del group[s["domain"]][s["item_idx"]]
+    # Drop the now-empty domain key.
+    if not group[s["domain"]]:
+        del group[s["domain"]]
+    # If no entity domains remain, drop the whole block — including any
+    # orphaned trigger/action, which HA would otherwise reject as an
+    # incomplete template configuration.
+    edit = Edit("replace", s["group_idx"])
+    if isinstance(group, dict) and not any(d in group for d in _ENTITY_DOMAINS):
+        data.pop(s["group_idx"])
+        edit = Edit("delete", s["group_idx"])
+    surgical = save_entry(base, file.entry.path, data, file.source, edit, yaml)
+    reload = await core_api.reload_domain("template")
+    return web.json_response({"status": "deleted", **write_fields(surgical), **core_api.reload_fields(reload)})
 
 
 routes: list[RouteDef] = [

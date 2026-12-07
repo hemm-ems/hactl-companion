@@ -1362,6 +1362,54 @@ _HELPER_SCHEMA = {
         },
     },
 }
+
+
+def _typed_read_desc(domain: str, list_shaped: bool) -> str:
+    """C-15's read half, as each typed family's read routes state it (D-25, D-27)."""
+    dir_list = "each file of an `!include_dir_list` directory (one entry per file), " if list_shaped else ""
+    unresolved = "`!include_dir_named`" if list_shaped else "`!include_dir_named` or `!include_dir_list`"
+    return (
+        f"Reads every file Home Assistant reads for `{domain}`: the `!include` target, the domain written out "
+        f"inline in `configuration.yaml`, each `*.yaml` under an `!include_dir_merge_*` directory (walked "
+        f"recursively), {dir_list}and every package under `homeassistant: packages:`, in each form Home "
+        f"Assistant honours (C-15). 409 naming the key when `{domain}` is wired through {unresolved}, or through "
+        f"an include outside the config directory or of a denied file, which this route does not follow — never a "
+        f"partial answer or a fallback file (D-27). 422 naming the file when `configuration.yaml` or a file it "
+        f"reaches cannot be read as config (D-23). The conventional file is read only when `configuration.yaml` "
+        f"has no `{domain}` key."
+    )
+
+
+def _typed_write_desc(domain: str) -> str:
+    """C-15's write half for a typed family's PUT and DELETE (D-25)."""
+    return (
+        f"Acts on the entry in the file the read found it in, when that file's root is the `{domain}` "
+        f"collection (an `!include` target or a merge-directory member). 409 naming the file when the entry "
+        f"sits under a key (inline in `configuration.yaml`, a package) or is a whole `!include_dir_list` file: "
+        f"splicing a single entry is only safe at a document's root (C-15, D-25); `PUT /v1/config/file` writes "
+        f"it. The refusal comes in a dry run too."
+    )
+
+
+_AUTOMATION_REF_DESC = (
+    "The automation's config `id`, its live `entity_id`, or its `alias`, matched at once and resolved the same "
+    "way by GET, PUT and DELETE (D-26). 409 listing the candidates when the reference names more than one "
+    "automation; 503 when a reference shaped like an entity_id matches nothing else and Home Assistant's "
+    "states could not be read."
+)
+
+
+def _automation_ref_param() -> dict[str, object]:
+    """A fresh dict per route: ruamel would anchor a shared one (see `_RELOAD_ERROR_DESC`)."""
+    return {
+        "name": "id",
+        "in": "query",
+        "required": True,
+        "schema": {"type": "string"},
+        "description": _AUTOMATION_REF_DESC,
+    }
+
+
 _HELPER_DELETE_DESC = (
     "Removes one YAML helper wherever the read path found it (D-14). From a file whose root is the "
     "domain's mapping (`<domain>: !include <file>`, `!include_dir_merge_named`) the entry is spliced out "
@@ -1842,6 +1890,7 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
     # Templates
     ("GET", "/v1/config/templates"): {
         "summary": "List all template sensor definitions",
+        "description": _typed_read_desc("template", list_shaped=True),
         "tags": ["templates"],
         "response_schema": _TEMPLATE_LIST_SCHEMA,
     },
@@ -1849,7 +1898,8 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
         "summary": "Get single template definition",
         "description": (
             "For a trigger-based entry, `content` is the whole block (trigger + entity) so the "
-            "trigger is visible; otherwise it is the entity item."
+            "trigger is visible; otherwise it is the entity item. "
+            "The `unique_id` is searched in every file the listing reads (C-15); 409 if two declare it."
         ),
         "tags": ["templates"],
         "parameters": [{"name": "id", "in": "query", "required": True, "schema": {"type": "string"}}],
@@ -1857,6 +1907,7 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
     },
     ("PUT", "/v1/config/template"): {
         "summary": "Update template definition",
+        "description": _typed_write_desc("template"),
         "tags": ["templates"],
         "parameters": [
             {"name": "id", "in": "query", "required": True, "schema": {"type": "string"}},
@@ -1908,6 +1959,7 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
     },
     ("DELETE", "/v1/config/template"): {
         "summary": "Delete template sensor",
+        "description": _typed_write_desc("template"),
         "tags": ["templates"],
         "parameters": [{"name": "id", "in": "query", "required": True, "schema": {"type": "string"}}],
         "response_schema": _RELOAD_RESULT_SCHEMA,
@@ -1915,17 +1967,22 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
     # Scripts
     ("GET", "/v1/config/scripts"): {
         "summary": "List all script definitions",
+        "description": _typed_read_desc("script", list_shaped=False),
         "tags": ["scripts"],
         "response_schema": _SCRIPT_LIST_SCHEMA,
     },
     ("GET", "/v1/config/script"): {
         "summary": "Get single script definition",
+        "description": (
+            "The script key is searched in every file the listing reads (C-15); 409 if two files define it."
+        ),
         "tags": ["scripts"],
         "parameters": [{"name": "id", "in": "query", "required": True, "schema": {"type": "string"}}],
         "response_schema": _SCRIPT_SCHEMA,
     },
     ("PUT", "/v1/config/script"): {
         "summary": "Update script definition",
+        "description": _typed_write_desc("script"),
         "tags": ["scripts"],
         "parameters": [
             {"name": "id", "in": "query", "required": True, "schema": {"type": "string"}},
@@ -1956,6 +2013,7 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
     },
     ("DELETE", "/v1/config/script"): {
         "summary": "Delete script",
+        "description": _typed_write_desc("script"),
         "tags": ["scripts"],
         "parameters": [{"name": "id", "in": "query", "required": True, "schema": {"type": "string"}}],
         "response_schema": _RELOAD_RESULT_SCHEMA,
@@ -1963,20 +2021,27 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
     # Automations
     ("GET", "/v1/config/automations"): {
         "summary": "List all automation definitions",
+        "description": _typed_read_desc("automation", list_shaped=True),
         "tags": ["automations"],
         "response_schema": _AUTOMATION_LIST_SCHEMA,
     },
     ("GET", "/v1/config/automation"): {
         "summary": "Get single automation definition",
+        "description": (
+            "Searches every file the listing reads (C-15). `id` in the answer is the resolved automation's "
+            'config id (`""` when it has none), not an echo of the reference: a client proves it holds a '
+            "config id by the answer carrying that very id."
+        ),
         "tags": ["automations"],
-        "parameters": [{"name": "id", "in": "query", "required": True, "schema": {"type": "string"}}],
+        "parameters": [_automation_ref_param()],
         "response_schema": _AUTOMATION_SCHEMA,
     },
     ("PUT", "/v1/config/automation"): {
         "summary": "Update automation definition",
+        "description": _typed_write_desc("automation"),
         "tags": ["automations"],
         "parameters": [
-            {"name": "id", "in": "query", "required": True, "schema": {"type": "string"}},
+            _automation_ref_param(),
             {"name": "dry_run", "in": "query", "required": False, "schema": {"type": "boolean", "default": True}},
         ],
         "requestBody": {
@@ -2004,8 +2069,9 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
     },
     ("DELETE", "/v1/config/automation"): {
         "summary": "Delete automation",
+        "description": _typed_write_desc("automation"),
         "tags": ["automations"],
-        "parameters": [{"name": "id", "in": "query", "required": True, "schema": {"type": "string"}}],
+        "parameters": [_automation_ref_param()],
         "response_schema": _RELOAD_RESULT_SCHEMA,
     },
     # Helpers

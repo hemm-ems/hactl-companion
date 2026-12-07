@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
@@ -14,7 +15,7 @@ from companion import core_api
 from companion.config_errors import ConfigShapeError, config_location, parse_config
 from companion.params import parse_bool_param
 from companion.surgical import Edit, read_source, save_entry, write_fields
-from companion.wiring import require_wired_target, wired_target_or_default
+from companion.wiring import LoadedFile, load_domain, refuse_unwritable, require_wired_target
 
 yaml = YAML()
 yaml.preserve_quotes = True
@@ -30,13 +31,31 @@ class RouteDef:
     handler: object
 
 
-def _load_scripts(base: str) -> tuple[dict[str, Any], Path, str]:
-    """Load the script file, returning (data_dict, file_path, source_text).
+def _load_everywhere(base: str) -> list[LoadedFile]:
+    """Every file holding scripts, wherever Home Assistant reads them from (C-15, #189)."""
+    return load_domain(base, SCRIPT_DOMAIN, SCRIPTS_FILE, dict, yaml)
 
-    The file is whichever one ``configuration.yaml`` wires ``script:`` to,
-    falling back to the conventional name when that cannot be established.
+
+def _rel(base: str, path: Path) -> str:
+    return os.path.relpath(path.resolve(), Path(base).resolve())
+
+
+def _locate(base: str, script_id: str) -> LoadedFile:
+    """The file defining ``script_id``: 404 if none, 409 naming them if more than one does.
+
+    A key defined in two files is not settled by an order here. HA's own answer
+    depends on the wiring (a merge directory keeps the later file's value; two
+    labelled keys are a duplicate HA reports), and a write must not pick one.
     """
-    return _load_scripts_from(base, wired_target_or_default(base, SCRIPT_DOMAIN, SCRIPTS_FILE))
+    owners = [file for file in _load_everywhere(base) if script_id in file.entries]
+    if not owners:
+        raise web.HTTPNotFound(text=f"Script not found: {script_id}")
+    if len(owners) > 1:
+        listed = ", ".join(_rel(base, file.entry.path) for file in owners)
+        raise web.HTTPConflict(
+            text=f"Script '{script_id}' is defined in more than one file ({listed}); edit the one you mean directly."
+        )
+    return owners[0]
 
 
 def _load_scripts_from(base: str, target: Path) -> tuple[dict[str, Any], Path, str]:
@@ -109,20 +128,22 @@ def _normalize_script_body(script_id: str, new_data: dict[str, Any]) -> dict[str
 async def get_scripts(request: web.Request) -> web.Response:
     """GET /v1/config/scripts — list all script definitions."""
     base = request.app["config_base_path"]
-    data, _target, _source = _load_scripts(base)
 
     result: list[dict[str, Any]] = []
-    for script_id, script in data.items():
-        if not isinstance(script, dict):
-            continue
-        result.append(
-            {
-                "id": script_id,
-                "alias": script.get("alias", ""),
-                "mode": script.get("mode", "single"),
-                "fields": _extract_fields(script),
-            }
-        )
+    seen: set[str] = set()
+    for file in _load_everywhere(base):
+        for script_id, script in file.entries.items():
+            if not isinstance(script, dict) or script_id in seen:
+                continue
+            seen.add(script_id)
+            result.append(
+                {
+                    "id": script_id,
+                    "alias": script.get("alias", ""),
+                    "mode": script.get("mode", "single"),
+                    "fields": _extract_fields(script),
+                }
+            )
 
     return web.json_response({"scripts": result})
 
@@ -134,12 +155,10 @@ async def get_script(request: web.Request) -> web.Response:
     if not script_id:
         raise web.HTTPBadRequest(text="Missing id parameter")
 
-    data, _target, _source = _load_scripts(base)
-    if script_id not in data:
-        raise web.HTTPNotFound(text=f"Script not found: {script_id}")
+    file = _locate(base, script_id)
 
     stream = StringIO()
-    yaml.dump({script_id: data[script_id]}, stream)
+    yaml.dump({script_id: file.entries[script_id]}, stream)
     return web.json_response({"id": script_id, "content": stream.getvalue()})
 
 
@@ -165,9 +184,9 @@ async def put_script(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="Script must be a YAML mapping")
     script_body = _normalize_script_body(script_id, new_data)
 
-    data, target, source = _load_scripts(base)
-    if script_id not in data:
-        raise web.HTTPNotFound(text=f"Script not found: {script_id}")
+    file = _locate(base, script_id)
+    refuse_unwritable(file.entry, base, f"Script '{script_id}'", SCRIPT_DOMAIN, SCRIPTS_FILE)
+    data = file.document
 
     if dry_run:
         import difflib
@@ -187,7 +206,7 @@ async def put_script(request: web.Request) -> web.Response:
         return web.json_response({"status": "dry_run", "diff": diff})
 
     data[script_id] = script_body
-    surgical = save_entry(base, target, data, source, Edit("replace", script_id), yaml)
+    surgical = save_entry(base, file.entry.path, data, file.source, Edit("replace", script_id), yaml)
     reload = await core_api.reload_domain("script")
     return web.json_response({"status": "applied", **write_fields(surgical), **core_api.reload_fields(reload)})
 
@@ -212,8 +231,10 @@ async def post_script(request: web.Request) -> web.Response:
 
     # C-10: prove HA reads this file before claiming the script was created.
     data, target, source = _load_scripts_from(base, require_wired_target(base, SCRIPT_DOMAIN, SCRIPTS_FILE))
-    if script_id in data:
-        raise web.HTTPConflict(text=f"Script already exists: {script_id}")
+    # A duplicate anywhere HA reads scripts from is a conflict (D-25).
+    for file in _load_everywhere(base):
+        if script_id in file.entries:
+            raise web.HTTPConflict(text=f"Script already exists: {script_id} (in {_rel(base, file.entry.path)})")
 
     data[script_id] = script_body
     surgical = save_entry(base, target, data, source, Edit("append", script_id), yaml)
@@ -249,12 +270,11 @@ async def delete_script(request: web.Request) -> web.Response:
     if not script_id:
         raise web.HTTPBadRequest(text="Missing id parameter")
 
-    data, target, source = _load_scripts(base)
-    if script_id not in data:
-        raise web.HTTPNotFound(text=f"Script not found: {script_id}")
-
+    file = _locate(base, script_id)
+    refuse_unwritable(file.entry, base, f"Script '{script_id}'", SCRIPT_DOMAIN, SCRIPTS_FILE)
+    data = file.document
     del data[script_id]
-    surgical = save_entry(base, target, data, source, Edit("delete", script_id), yaml)
+    surgical = save_entry(base, file.entry.path, data, file.source, Edit("delete", script_id), yaml)
     reload = await core_api.reload_domain("script")
     return web.json_response({"status": "deleted", **write_fields(surgical), **core_api.reload_fields(reload)})
 

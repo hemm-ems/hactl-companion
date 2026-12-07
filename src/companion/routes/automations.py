@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
@@ -14,7 +15,7 @@ from companion import core_api
 from companion.config_errors import ConfigShapeError, config_location, parse_config
 from companion.params import parse_bool_param
 from companion.surgical import Edit, read_source, save_entry, write_fields
-from companion.wiring import require_wired_target, wired_target_or_default
+from companion.wiring import LoadedFile, load_domain, refuse_unwritable, require_wired_target
 
 yaml = YAML()
 yaml.preserve_quotes = True
@@ -30,22 +31,19 @@ class RouteDef:
     handler: object
 
 
-def _load_automations(base: str) -> tuple[list[Any], Path, str]:
-    """Load the automation file, returning (data_list, file_path, source_text).
-
-    The file is whichever one ``configuration.yaml`` wires ``automation:`` to,
-    falling back to the conventional name when that cannot be established.
-    """
-    return _load_automations_from(base, wired_target_or_default(base, AUTOMATION_DOMAIN, AUTOMATIONS_FILE))
+def _load_everywhere(base: str) -> list[LoadedFile]:
+    """Every file holding automations, wherever Home Assistant reads them from (C-15, #189)."""
+    return load_domain(base, AUTOMATION_DOMAIN, AUTOMATIONS_FILE, list, yaml)
 
 
 def _load_automations_from(base: str, target: Path) -> tuple[list[Any], Path, str]:
     """Load an explicit automation file, returning (data_list, path, source_text).
 
-    The source text travels with the parsed data because a write only rewrites
-    the entry it was asked to change (see :mod:`companion.surgical`), and that
-    needs the exact bytes the tree was parsed from — not a re-read, which would
-    be a second, later view of the file.
+    The create's view: the one file a new entry may be appended to (C-10). The
+    source text travels with the parsed data because a write only rewrites the
+    entry it was asked to change (see :mod:`companion.surgical`), and that needs
+    the exact bytes the tree was parsed from — not a re-read, which would be a
+    second, later view of the file.
     """
     if not target.is_file():
         raise web.HTTPNotFound(text=f"File not found: {target.name}")
@@ -59,40 +57,116 @@ def _load_automations_from(base: str, target: Path) -> tuple[list[Any], Path, st
     return data, target, source
 
 
-def _find_automation(data: list[Any], candidate: str) -> tuple[int, dict[str, Any]] | None:
-    """Find an automation by config id, falling back to alias.
+@dataclass(frozen=True)
+class _Hit:
+    """One automation entry: the file holding it and its index in that file's list."""
 
-    HA derives the live entity_id from `alias`, not the config `id`, so a
-    caller may reasonably pass either.
+    file: LoadedFile
+    index: int
+    item: dict[str, Any]
+
+    @property
+    def config_id(self) -> str:
+        """The config id as the answer carries it: ``""`` for an automation without one."""
+        return str(self.item["id"]) if "id" in self.item else ""
+
+    def describe(self, base: str) -> str:
+        alias = self.item.get("alias", "")
+        return f"id {self.config_id!r} (alias {alias!r}) in {_rel(base, self.file.entry.path)}"
+
+
+def _hits(loaded: list[LoadedFile]) -> list[_Hit]:
+    return [
+        _Hit(file, index, item) for file in loaded for index, item in enumerate(file.entries) if isinstance(item, dict)
+    ]
+
+
+def _rel(base: str, path: Path) -> str:
+    return os.path.relpath(path.resolve(), Path(base).resolve())
+
+
+async def _resolve(base: str, reference: str) -> _Hit:
+    """The one automation ``reference`` names, for GET, PUT and DELETE alike (D-26).
+
+    Three forms, matched at once — never in a precedence order: the config
+    ``id``, the ``alias``, and the live ``entity_id``. An entity_id reaches the
+    config through ``/api/states``: HA sets ``attributes.id`` to the config id;
+    an automation without an ``id:`` has none, and is matched by its
+    ``friendly_name`` against the alias of the entries without an ``id:``.
+
+    One match acts. Two or more are refused with 409 listing every candidate: a
+    precedence order is what let the old DELETE fall through to an alias once
+    the id it was sent had gone — a different automation, deleted without a
+    word. None is 404, unless the reference is shaped like an entity_id and the
+    states could not be read: then 503, because "not found" would be a
+    confident answer about an instance this service could not see.
     """
-    for idx, item in enumerate(data):
-        if isinstance(item, dict) and item.get("id") == candidate:
-            return idx, item
-    for idx, item in enumerate(data):
-        if isinstance(item, dict) and item.get("alias") == candidate:
-            return idx, item
-    return None
+    hits = _hits(_load_everywhere(base))
+    matched: dict[tuple[Path, tuple[str, ...], int], _Hit] = {}
+
+    def take(hit: _Hit) -> None:
+        matched.setdefault((hit.file.entry.path, hit.file.entry.key_path, hit.index), hit)
+
+    for hit in hits:
+        # `id: 1700000000000` unquoted parses as an int; HA's schema makes it the
+        # string "1700000000000", and so does every comparison here.
+        if ("id" in hit.item and hit.config_id == reference) or hit.item.get("alias") == reference:
+            take(hit)
+
+    if reference.startswith(f"{AUTOMATION_DOMAIN}."):
+        states = await core_api.get_states()
+        if states is None:
+            if not matched:
+                raise web.HTTPServiceUnavailable(
+                    text=(
+                        f"'{reference}' looks like an entity_id, and Home Assistant's states could not be read to "
+                        f"resolve it; retry, or name the automation by its config id."
+                    )
+                )
+        else:
+            for state in states:
+                if not isinstance(state, dict) or state.get("entity_id") != reference:
+                    continue
+                attributes = state.get("attributes") or {}
+                config_id = attributes.get("id")
+                for hit in hits:
+                    if config_id is not None:
+                        if "id" in hit.item and str(hit.item["id"]) == str(config_id):
+                            take(hit)
+                    elif "id" not in hit.item and hit.item.get("alias") == attributes.get("friendly_name"):
+                        take(hit)
+
+    if not matched:
+        raise web.HTTPNotFound(text=f"Automation not found: {reference}")
+    if len(matched) > 1:
+        listed = "; ".join(hit.describe(base) for hit in matched.values())
+        raise web.HTTPConflict(
+            text=(
+                f"Automation reference '{reference}' is ambiguous: it names {len(matched)} automations by config id, "
+                f"alias or entity_id — {listed}. Retry with a reference only one of them answers to."
+            )
+        )
+    return next(iter(matched.values()))
 
 
-async def _resolve_automation_id_via_states(candidate: str) -> str | None:
-    """Resolve a live entity_id (or unrecognized identifier) to its config id.
+def _refuse_taken_id(base: str, new_item: dict[str, Any], *, besides: _Hit | None) -> None:
+    """409 if ``new_item``'s id is held by an automation other than ``besides``, anywhere HA reads them (D-25).
 
-    HA always sets an automation entity's `attributes.id` to its config id,
-    regardless of the alias-derived entity_id — this bridges "the id used
-    for storage" and "the id used for the live entity" without reimplementing
-    HA's slugify. Returns None if no live state matches or states can't be
-    fetched (best-effort).
+    The create's duplicate check, and the update's: a PUT that renamed an entry
+    onto an id another file holds left two automations HA cannot tell apart.
     """
-    states = await core_api.get_states()
-    if states is None:
-        return None
-    for state in states:
-        if not isinstance(state, dict):
+    if "id" not in new_item:
+        return
+    wanted = str(new_item["id"])
+    for hit in _hits(_load_everywhere(base)):
+        if besides is not None and (hit.file.entry, hit.index) == (besides.file.entry, besides.index):
             continue
-        config_id: str | None = state.get("attributes", {}).get("id")
-        if state.get("entity_id") == candidate or config_id == candidate:
-            return config_id
-    return None
+        if "id" in hit.item and hit.config_id == wanted:
+            raise web.HTTPConflict(text=f"Automation already exists: {wanted} (in {_rel(base, hit.file.entry.path)})")
+
+
+def _require_writable(base: str, hit: _Hit, reference: str) -> None:
+    refuse_unwritable(hit.file.entry, base, f"Automation '{reference}'", AUTOMATION_DOMAIN, AUTOMATIONS_FILE)
 
 
 async def _poll_automation_entity_id(config_id: str, attempts: int = 5, delay: float = 0.4) -> str | None:
@@ -115,15 +189,13 @@ async def _poll_automation_entity_id(config_id: str, attempts: int = 5, delay: f
 async def get_automations(request: web.Request) -> web.Response:
     """GET /v1/config/automations — list all automation definitions."""
     base = request.app["config_base_path"]
-    data, _target, _source = _load_automations(base)
 
     result: list[dict[str, Any]] = []
-    for item in data:
-        if not isinstance(item, dict):
-            continue
+    for hit in _hits(_load_everywhere(base)):
+        item = hit.item
         result.append(
             {
-                "id": item.get("id", ""),
+                "id": hit.config_id,
                 "alias": item.get("alias", ""),
                 "mode": item.get("mode", "single"),
                 "description": item.get("description", ""),
@@ -140,15 +212,10 @@ async def get_automation(request: web.Request) -> web.Response:
     if not automation_id:
         raise web.HTTPBadRequest(text="Missing id parameter")
 
-    data, _target, _source = _load_automations(base)
-
-    for item in data:
-        if isinstance(item, dict) and item.get("id") == automation_id:
-            stream = StringIO()
-            yaml.dump(item, stream)
-            return web.json_response({"id": automation_id, "content": stream.getvalue()})
-
-    raise web.HTTPNotFound(text=f"Automation not found: {automation_id}")
+    hit = await _resolve(base, automation_id)
+    stream = StringIO()
+    yaml.dump(hit.item, stream)
+    return web.json_response({"id": hit.config_id, "content": stream.getvalue()})
 
 
 async def put_automation(request: web.Request) -> web.Response:
@@ -172,33 +239,32 @@ async def put_automation(request: web.Request) -> web.Response:
     if not isinstance(new_item, dict):
         raise web.HTTPBadRequest(text="Automation must be a YAML mapping")
 
-    data, target, source = _load_automations(base)
+    hit = await _resolve(base, automation_id)
+    _require_writable(base, hit, automation_id)
+    _refuse_taken_id(base, new_item, besides=hit)
 
-    for idx, item in enumerate(data):
-        if isinstance(item, dict) and item.get("id") == automation_id:
-            if dry_run:
-                import difflib
+    if dry_run:
+        import difflib
 
-                old_stream = StringIO()
-                yaml.dump(item, old_stream)
-                new_stream = StringIO()
-                yaml.dump(new_item, new_stream)
-                diff = "".join(
-                    difflib.unified_diff(
-                        old_stream.getvalue().splitlines(keepends=True),
-                        new_stream.getvalue().splitlines(keepends=True),
-                        fromfile=f"a/{automation_id}",
-                        tofile=f"b/{automation_id}",
-                    )
-                )
-                return web.json_response({"status": "dry_run", "diff": diff})
+        old_stream = StringIO()
+        yaml.dump(hit.item, old_stream)
+        new_stream = StringIO()
+        yaml.dump(new_item, new_stream)
+        diff = "".join(
+            difflib.unified_diff(
+                old_stream.getvalue().splitlines(keepends=True),
+                new_stream.getvalue().splitlines(keepends=True),
+                fromfile=f"a/{automation_id}",
+                tofile=f"b/{automation_id}",
+            )
+        )
+        return web.json_response({"status": "dry_run", "diff": diff})
 
-            data[idx] = new_item
-            surgical = save_entry(base, target, data, source, Edit("replace", idx), yaml)
-            reload = await core_api.reload_domain("automation")
-            return web.json_response({"status": "applied", **write_fields(surgical), **core_api.reload_fields(reload)})
-
-    raise web.HTTPNotFound(text=f"Automation not found: {automation_id}")
+    data = hit.file.document
+    data[hit.index] = new_item
+    surgical = save_entry(base, hit.file.entry.path, data, hit.file.source, Edit("replace", hit.index), yaml)
+    reload = await core_api.reload_domain("automation")
+    return web.json_response({"status": "applied", **write_fields(surgical), **core_api.reload_fields(reload)})
 
 
 async def post_automation(request: web.Request) -> web.Response:
@@ -222,19 +288,19 @@ async def post_automation(request: web.Request) -> web.Response:
     # C-10: prove HA reads this file before claiming the automation was created.
     data, target, source = _load_automations_from(base, require_wired_target(base, AUTOMATION_DOMAIN, AUTOMATIONS_FILE))
 
-    # Check for duplicate id
-    for item in data:
-        if isinstance(item, dict) and item.get("id") == new_item["id"]:
-            raise web.HTTPConflict(text=f"Automation already exists: {new_item['id']}")
+    # A duplicate anywhere Home Assistant reads automations from is a conflict,
+    # not a second entry (D-25): the create's target is one file, its question
+    # "does this id exist?" is a read.
+    _refuse_taken_id(base, new_item, besides=None)
 
     data.append(new_item)
     surgical = save_entry(base, target, data, source, Edit("append"), yaml)
     reload = await core_api.reload_domain("automation")
-    entity_id = await _poll_automation_entity_id(new_item["id"]) if reload.ok else None
+    entity_id = await _poll_automation_entity_id(str(new_item["id"])) if reload.ok else None
     return web.json_response(
         {
             "status": "created",
-            "id": new_item["id"],
+            "id": str(new_item["id"]),
             "entity_id": entity_id,
             **write_fields(surgical),
             **core_api.reload_fields(reload),
@@ -246,31 +312,22 @@ async def post_automation(request: web.Request) -> web.Response:
 async def delete_automation(request: web.Request) -> web.Response:
     """DELETE /v1/config/automation?id=<id> — delete automation.
 
-    `id` may be the config id, the alias, or (if neither matches the config
-    file) the live entity_id — HA derives entity_id from alias, so callers
-    working from `hactl auto` output may only have the display identifier.
+    ``id`` is resolved exactly as the GET resolves it (D-26): the config id, the
+    alias, or the live entity_id, matched at once; a reference that names more
+    than one automation is refused with 409, never settled by an order.
     """
     base = request.app["config_base_path"]
     automation_id = request.query.get("id", "")
     if not automation_id:
         raise web.HTTPBadRequest(text="Missing id parameter")
 
-    data, target, source = _load_automations(base)
-
-    match = _find_automation(data, automation_id)
-    if match is None:
-        resolved_id = await _resolve_automation_id_via_states(automation_id)
-        if resolved_id is not None:
-            match = _find_automation(data, resolved_id)
-
-    if match is not None:
-        idx, _item = match
-        data.pop(idx)
-        surgical = save_entry(base, target, data, source, Edit("delete", idx), yaml)
-        reload = await core_api.reload_domain("automation")
-        return web.json_response({"status": "deleted", **write_fields(surgical), **core_api.reload_fields(reload)})
-
-    raise web.HTTPNotFound(text=f"Automation not found: {automation_id}")
+    hit = await _resolve(base, automation_id)
+    _require_writable(base, hit, automation_id)
+    data = hit.file.document
+    data.pop(hit.index)
+    surgical = save_entry(base, hit.file.entry.path, data, hit.file.source, Edit("delete", hit.index), yaml)
+    reload = await core_api.reload_domain("automation")
+    return web.json_response({"status": "deleted", **write_fields(surgical), **core_api.reload_fields(reload)})
 
 
 routes: list[RouteDef] = [

@@ -22,7 +22,7 @@ from companion import core_api, registry
 from companion.config_errors import ConfigShapeError, config_location, parse_config
 from companion.params import parse_bool_param
 from companion.surgical import Edit, read_source, save_entry, write_fields
-from companion.wiring import DomainFile, readable_domain_files, require_wired_target, wired_target_or_default
+from companion.wiring import DomainFile, readable_domain_files, require_wired_target
 
 yaml = YAML()
 yaml.preserve_quotes = True
@@ -123,19 +123,6 @@ def _load_helpers_from(base: str, target: Path, key_path: tuple[str, ...] = ()) 
     if not isinstance(data, dict):
         raise ConfigShapeError(location, "mapping")
     return data, source
-
-
-def _load_helpers(base: str, domain: str) -> tuple[dict[str, Any], Path, str]:
-    """Load a helper YAML file, returning (data_dict, file_path, source_text).
-
-    The single-file view, kept for the create path and for callers that need the
-    source text to splice. Reads go through :func:`_load_helpers_everywhere`,
-    which sees all four wirings; this one sees the file a new entry may be
-    appended to.
-    """
-    target = wired_target_or_default(base, domain, yaml_file_for_domain(domain))
-    data, source = _load_helpers_from(base, target)
-    return data, target, source
 
 
 def _in_file(data: dict[str, Any] | None, key_path: tuple[str, ...]) -> dict[str, Any]:
@@ -415,8 +402,12 @@ async def post_helper(request: web.Request) -> web.Response:
     helper_body = new_data[helper_id]
 
     data, source = _load_helpers_from(base, target)
-    if helper_id in data:
-        raise web.HTTPConflict(text=f"Helper already exists: {helper_id}")
+    # A duplicate anywhere HA reads this domain from is a conflict, not a second
+    # definition (D-25): the create writes one file, its "does this exist?" is a read.
+    owner = _helper_owner(base, domain, str(helper_id))
+    if helper_id in data or owner is not None:
+        where = f" (in {owner[1].path.name})" if owner is not None else ""
+        raise web.HTTPConflict(text=f"Helper already exists: {helper_id}{where}")
 
     data[helper_id] = helper_body
     surgical = save_entry(base, target, data, source, Edit("append", helper_id), yaml)
