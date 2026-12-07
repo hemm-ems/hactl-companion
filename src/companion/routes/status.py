@@ -9,7 +9,7 @@ from aiohttp import web
 
 from companion import __version__
 from companion.auth import is_trusted_ingress
-from companion.routes.health import RouteDef
+from companion.routes import RouteDef
 
 
 async def get_status(request: web.Request) -> web.Response:

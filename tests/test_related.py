@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -492,3 +493,33 @@ async def test_related_entity_stale_param_live_entity_reports_not_stale(
     assert data["stale_refs"] == []
     # live relations are still reported when ?stale=true is passed for a live entity
     assert any(item["entity_id"] == GENERATED_ENTITY_ID for item in data["related"])
+
+
+async def test_related_yaml_relations_survive_one_unreadable_include(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    config_dir: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """A member that is secrets.yaml by another name, or an include outside /config, costs only itself.
+
+    The resolver used to raise for either, and the whole YAML relation set was dropped with it.
+    """
+    seed_related_fixture(config_dir)
+    outside = tmp_path_factory.mktemp("outside") / "x.yaml"
+    outside.write_text("a: b\n", encoding="utf-8")
+    (config_dir / "grp").mkdir()
+    (config_dir / "grp" / "secrets.yaml").write_text("k: v\n", encoding="utf-8")
+    os.symlink("secrets.yaml", config_dir / "grp" / "z_link.yaml")
+    with (config_dir / "configuration.yaml").open("a", encoding="utf-8") as stream:
+        stream.write(f"hactl_grp: !include_dir_named grp\nhactl_out: !include {outside}\n")
+
+    resp = await client.get(f"/v1/related/entity?entity_id={SOURCE_ENTITY_ID}", headers=auth_headers)
+
+    assert resp.status == 200
+    data = await resp.json()
+    assert {
+        "entity_id": YAML_PEER_ENTITY_ID,
+        "relationship": "yaml-reference",
+        "detail": "configuration.yaml",
+    } in data["related"]

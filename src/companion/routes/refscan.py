@@ -18,7 +18,6 @@ references", "renamed everywhere" — certifies over a half it never saw.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
 from aiohttp import web
@@ -45,13 +44,7 @@ from companion.refsources import (
     unwritable_fields,
     unwritable_records,
 )
-
-
-@dataclass
-class RouteDef:
-    method: str
-    path: str
-    handler: object
+from companion.routes import RouteDef
 
 
 async def get_ref_scan(request: web.Request) -> web.Response:

@@ -1,0 +1,48 @@
+# Layering contract (D-29, INVARIANTS C-24). Checked by `make lint` (lint-imports).
+#
+#   routes  ->  core  ->  domains (a leaf)
+#
+# A route module may import any core module; a core module never imports a
+# route module (only the server registers them); route modules never import
+# each other (shared names go to a core module, domain names to `domains`);
+# `domains` imports nothing from the package. Nothing but the entry point
+# imports the server: the server's own exemption from the first rule would
+# otherwise also exempt a core -> server -> routes chain.
+
+[importlinter]
+root_package = companion
+include_external_packages = False
+
+[importlinter:contract:core-never-imports-routes]
+name = Core modules never import route modules (only the server registers them)
+type = forbidden
+source_modules =
+    companion.*
+forbidden_modules =
+    companion.routes
+ignore_imports =
+    companion.server -> companion.routes.*
+
+[importlinter:contract:only-main-imports-server]
+name = Only the entry point imports the server
+type = forbidden
+source_modules =
+    companion.*
+forbidden_modules =
+    companion.server
+ignore_imports =
+    companion.__main__ -> companion.server
+
+[importlinter:contract:routes-are-independent]
+name = Route modules never import each other
+type = independence
+modules =
+    companion.routes.*
+
+[importlinter:contract:domains-is-a-leaf]
+name = domains imports nothing from companion
+type = forbidden
+source_modules =
+    companion.domains
+forbidden_modules =
+    companion.*

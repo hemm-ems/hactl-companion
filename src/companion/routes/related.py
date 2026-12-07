@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import unicodedata
 from collections import defaultdict
@@ -13,9 +14,13 @@ from typing import Any
 
 from aiohttp import web
 
+from companion.includes import Visit, entry_kind
 from companion.params import parse_bool_param
-from companion.refscan import include_tag, iter_config_trees, render_path, scan_tree_for_literal
-from companion.yaml_resolver import CircularIncludeError, YamlResolver, include_dir_files
+from companion.refscan import iter_config_trees, render_path, scan_tree_for_literal
+from companion.routes import RouteDef
+from companion.yaml_resolver import CircularIncludeError, YamlResolver
+
+logger = logging.getLogger(__name__)
 
 # Relationship name for "this automation's config mentions the entity". Distinct
 # from `yaml-reference` (an entity that merely co-occurs in the same YAML node),
@@ -29,13 +34,6 @@ AUTOMATION_RELATIONSHIP = "automation-reference"
 _AUTOMATION_KEY_RE = re.compile(r"^automation(\s+\S+)?$")
 
 _NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
-
-
-@dataclass
-class RouteDef:
-    method: str
-    path: str
-    handler: object
 
 
 @dataclass(frozen=True)
@@ -206,12 +204,18 @@ class RelatedGraph:
         # target looks like it escapes the config dir (e.g. a symlinked /config).
         base = self._base.resolve()
 
+        def on_edge(_includer: Visit, tag: str, path: tuple[Any, ...], target: str, members: list[str]) -> None:
+            kind = _automation_file_kind(tag, path)
+            if kind is None:
+                return
+            for child in members if members or tag != "!include" else [target]:
+                location = _location_within(child, base)
+                if location is not None:
+                    file_kinds.setdefault(location, kind)
+
         # `contains` skips parsing files that can hold neither the entity nor an
         # include; without it this walk roughly doubles the cost of the endpoint.
-        for location, abs_path, tree in iter_config_trees(base, contains=entity_id):
-            for child, kind in _automation_include_kinds(tree, abs_path.parent, base):
-                file_kinds.setdefault(child, kind)
-
+        for location, _abs_path, tree in iter_config_trees(base, contains=entity_id, on_edge=on_edge):
             blocks = _automation_blocks(tree, file_kinds.get(location), location)
             if not blocks:
                 continue
@@ -241,10 +245,16 @@ class RelatedGraph:
         config = self._base / "configuration.yaml"
         if not config.is_file():
             return
+        # Lenient: an include it cannot read is left out, so one bad file (a member
+        # symlinked to secrets.yaml, a target outside the config directory) costs
+        # only its own relations, not every YAML relation in the config.
+        resolver = YamlResolver(self._base, lenient=True)
         try:
-            data = YamlResolver(self._base).load("configuration.yaml", resolve=True)
+            data = resolver.load("configuration.yaml", resolve=True)
         except (FileNotFoundError, PermissionError, ValueError, CircularIncludeError):
             return
+        if resolver.skipped:
+            logger.info("ent related: YAML includes left out: %s", ", ".join(resolver.skipped))
         self.yaml_entity_refs.update(_yaml_entity_pairs(data, self.entity_ids))
 
 
@@ -320,37 +330,34 @@ def _keyed_automation_nodes(node: Any, path: tuple[Any, ...] = ()) -> list[tuple
     return matches
 
 
-def _automation_include_kinds(tree: Any, context_dir: Path, base: Path) -> list[tuple[str, str]]:
-    """``(location, kind)`` for every file an ``automation:`` key includes.
+def _automation_file_kind(tag: str, path: tuple[Any, ...]) -> str | None:
+    """How a file an ``automation:`` key includes lays out its automations, or None.
 
-    ``kind`` is ``"list"`` when the target file holds a list of automations
-    (``!include automations.yaml``, ``!include_dir_merge_list automations/``) and
-    ``"single"`` when the whole file is one automation (``!include_dir_list``).
-    Named-dir tags are not valid for the automation domain and are ignored.
+    ``"list"`` when the file holds a list of automations (an ``!include``
+    target, a merge-directory member), ``"single"`` when the whole file is one
+    automation (an ``!include_dir_list`` member). The answer is
+    :func:`companion.includes.entry_kind`'s — the rule the C-15 read resolves the
+    same key by (D-28) — so this attribution and ``GET /v1/config/automations``
+    cannot disagree about which files hold automations. ``path`` is the include
+    node's position in its file; only a value sitting directly under an
+    ``automation``-ish key counts (:func:`_keyed_automation_nodes`).
     """
-    kinds: list[tuple[str, str]] = []
-    for _path, value in _keyed_automation_nodes(tree):
-        tagged = include_tag(value)
-        if tagged is None:
-            continue
-        tag, raw = tagged
-        dest = (context_dir / raw).resolve()
-        if tag == "!include":
-            targets, kind = [dest], "list"
-        elif tag in ("!include_dir_merge_list", "!include_dir_list"):
-            try:
-                targets = include_dir_files(dest, base)
-            except ValueError:
-                continue  # escapes the config dir; the walk skips it too
-            kind = "list" if tag == "!include_dir_merge_list" else "single"
-        else:
-            continue
-        for target in targets:
-            try:
-                kinds.append((target.relative_to(base).as_posix(), kind))
-            except ValueError:
-                continue  # escapes the config dir; the walk skips it too
-    return kinds
+    if not path or not _is_automation_key(path[-1]):
+        return None
+    kind = entry_kind(tag, list_shaped=True)
+    if kind in ("root", "member"):
+        return "list"
+    if kind == "single":
+        return "single"
+    return None
+
+
+def _location_within(path: str, base: Path) -> str | None:
+    """``path``'s config-relative location (resolved, as the walk reports it), or None outside ``base``."""
+    try:
+        return Path(path).resolve().relative_to(base).as_posix()
+    except ValueError:
+        return None
 
 
 def _automation_blocks(tree: Any, file_kind: str | None, location: str) -> list[AutomationBlock]:

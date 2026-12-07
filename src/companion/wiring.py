@@ -33,6 +33,7 @@ escape hatch for any layout this module cannot prove.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -42,14 +43,21 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
 from companion.config_errors import ConfigShapeError, config_location, parse_config
+from companion.includes import (
+    CONFIGURATION_FILE,
+    MAPPING_TAGS,
+    TAG_RULES,
+    dir_members,
+    entry_kind,
+    unresolved_reason,
+)
 from companion.pathguard import confine, is_denied_path, is_within
 from companion.surgical import read_source
-from companion.yaml_resolver import ConfigYamlError, include_dir_files
+from companion.yaml_resolver import ConfigYamlError
 
 yaml = YAML()
 yaml.preserve_quotes = True
 
-CONFIGURATION_FILE = "configuration.yaml"
 PACKAGES_KEY = "packages"
 
 
@@ -71,7 +79,7 @@ def _tag_of(node: Any) -> str | None:
     return getattr(tag, "value", None) if tag is not None else None
 
 
-def _contained_path(base: str | Path, relative: str) -> Path:
+def _contained_path(base: str | Path, relative: str, context: str | None = None) -> Path:
     """Resolve ``relative`` under ``base``, refusing traversal and denied names.
 
     The include target comes from a user-authored ``configuration.yaml``, so it
@@ -83,10 +91,14 @@ def _contained_path(base: str | Path, relative: str) -> Path:
     ``?domain=`` query parameter — so "it is a literal" was true of some callers
     and not of the class, which is the shape of every C-3 hole this project has
     had.
+
+    ``context`` is the directory of the file the include is written in, as the
+    include chain names it: Home Assistant joins an include to it (D-28). None is
+    the config directory itself.
     """
     base_path = Path(base).resolve()
     try:
-        target = confine(base_path, relative)
+        target = confine(base_path, os.path.join(context, relative) if context is not None else relative)
     except ValueError:
         msg = f"'{relative}' is included from outside the config directory; refusing to write there"
         raise NotWiredError(msg) from None
@@ -184,7 +196,7 @@ def wired_target(base: str | Path, domain: str, conventional_file: str) -> Path:
         tag = _tag_of(value)
         if tag == "!include":
             includes.append((key, _contained_path(base, str(value.value).strip())))
-        elif tag is not None and tag.startswith("!include_dir_"):
+        elif tag is not None and tag in TAG_RULES and TAG_RULES[tag].directory:
             rejected.append(f"'{key}:' uses {tag}, which cannot be targeted for a single new entry")
         else:
             rejected.append(f"'{key}:' is defined inline, and appending to an inline mapping is not safe")
@@ -235,20 +247,9 @@ def wired_target(base: str | Path, domain: str, conventional_file: str) -> Path:
 #     identity comes from the FILE (its name, or its position), not from
 #     anything written in the document. That is a third entry model and it is
 #     declared debt below rather than guessed at.
-
-#: The directory includes whose member files carry the domain's own structure.
-MERGE_DIR_TAGS = frozenset({"!include_dir_merge_named", "!include_dir_merge_list"})
-
-#: The directory includes this module does not resolve, and why. A route that
-#: reads strictly (:func:`readable_domain_files` with ``strict=True``) refuses a
-#: domain wired through one of these (D-27); the lenient helper read treats it as
-#: unwired. ``!include_dir_list`` is resolved after all for a LIST-shaped domain
-#: (automation, template): there each file is one list item carrying its own
-#: ``id:`` / ``unique_id:``, so nothing is invented from the file.
-UNRESOLVED_DIR_TAGS = {
-    "!include_dir_named": "entry ids would come from the file NAMES, not from the documents",
-    "!include_dir_list": "each file is one entry with no id of its own",
-}
+#
+# Those rules live in `companion.includes` (D-28): `dir_members` is the member
+# rule and `entry_kind` the per-domain one, shared with `ent related`.
 
 #: How a file holds a domain's entries — which decides whether one can be spliced.
 #:
@@ -319,31 +320,31 @@ class DomainFile:
         return f"DomainFile({self.path.name!r}, {self.key_path!r}, {self.kind!r})"
 
 
-def _dir_members(base: str | Path, root: Path) -> list[Path]:
-    """Every file a directory include of ``root`` reads, by HA's rules.
+def _dir_members(base: str | Path, root: str) -> list[str]:
+    """Every file a directory include of ``root`` reads, by HA's rules, as the chain names it.
 
-    ``annotatedyaml.loader._find_files``, via :func:`yaml_resolver.include_dir_files`
-    — the one place that rule lives, shared with the resolver and ``ref scan``
-    (it used to be restated here, and the resolver's copy had drifted to one
-    level deep). HA additionally skips ``secrets.yaml``. ``root`` has been
-    through :func:`_follow` already, so it is inside the config directory.
+    :func:`companion.includes.dir_members` — the one place that rule lives
+    (recursive, dot-names and ``secrets.yaml`` skipped) — less any file the path
+    guard refuses. ``root`` has been through :func:`_follow` already, so it is
+    inside the config directory.
     """
-    found = [path for path in include_dir_files(root, Path(base)) if path.name != "secrets.yaml"]
-    return [path for path in found if _is_readable(base, path)]
+    members = dir_members(root, str(Path(base).resolve()))
+    return [path for path in members if _is_readable(base, Path(os.path.realpath(path)))]
 
 
-def _follow(base: str | Path, where: str, tag: str, target: str, *, strict: bool) -> Path | None:
-    """The path an include names, or what a read does when it may not go there.
+def _follow(base: str | Path, where: str, tag: str, target: str, context: str, *, strict: bool) -> str | None:
+    """The path an include names, joined to ``context`` (D-28), or what a read does when it may not go there.
 
     An include outside the config directory, or of a denied file
     (``secrets.yaml``), is one the path guard will not read (C-3). A strict read
     refuses (D-27: leaving the entries out would report a partial view as the
     whole; a 5xx would be retried for a config that does not change), naming
     the include; the lenient read skips it, as it skips every include it cannot
-    follow.
+    follow. The answer is the path as the chain names it, which is what the
+    included file's own includes are joined to.
     """
     try:
-        return _contained_path(base, target)
+        _contained_path(base, target, context)
     except NotWiredError as exc:
         if not strict:
             return None
@@ -352,6 +353,12 @@ def _follow(base: str | Path, where: str, tag: str, target: str, *, strict: bool
             f"leaving those entries out would report a partial view as the whole."
         )
         raise UnresolvedWiringError(msg) from exc
+    # As written, not normalized: `link/..` is resolved through the link (D-28).
+    return os.path.join(context, target)
+
+
+def _real(path: str) -> Path:
+    return Path(os.path.realpath(path))
 
 
 def _is_readable(base: str | Path, path: Path) -> bool:
@@ -391,10 +398,10 @@ def _package_files(base: str | Path, config: dict[str, Any], domain: str, *, str
     if tag is None:
         if not isinstance(value, dict):
             return []
-        holder = _contained_path(base, CONFIGURATION_FILE)
+        holder = str(_contained_path(base, CONFIGURATION_FILE))
         return _packages_in(base, holder, ("homeassistant", PACKAGES_KEY), value, domain, strict=strict)
 
-    if tag not in ("!include", "!include_dir_named", "!include_dir_merge_named"):
+    if tag not in MAPPING_TAGS:
         if strict:
             msg = (
                 f"{where} through '{tag} {getattr(value, 'value', '')}', which does not name packages by name; "
@@ -403,35 +410,46 @@ def _package_files(base: str | Path, config: dict[str, Any], domain: str, *, str
             raise UnresolvedWiringError(msg)
         return []
 
-    root = _follow(base, where, tag, str(value.value).strip(), strict=strict)
+    root = _follow(base, where, tag, str(value.value).strip(), _config_dir(base), strict=strict)
     if root is None:
         return []
     found: list[DomainFile] = []
-    if tag == "!include_dir_named":
+    if TAG_RULES[tag].placement == "named":  # each member IS one package
         for path in _dir_members(base, root):
-            found.extend(DomainFile(path, (key,)) for key in domain_keys(_read_package(base, path), domain))
+            found.extend(DomainFile(_real(path), (key,)) for key in domain_keys(_read_package(base, path), domain))
         return found
     for path in [root] if tag == "!include" else _dir_members(base, root):
         found.extend(_packages_in(base, path, (), _read_package(base, path), domain, strict=strict))
     return found
 
 
+def _config_dir(base: str | Path) -> str:
+    """The config directory: what ``configuration.yaml``'s own includes are joined to."""
+    return str(Path(base).resolve())
+
+
 def _packages_in(
-    base: str | Path, holder: Path, prefix: tuple[str, ...], packages: dict[str, Any], domain: str, *, strict: bool
+    base: str | Path, holder: str, prefix: tuple[str, ...], packages: dict[str, Any], domain: str, *, strict: bool
 ) -> list[DomainFile]:
-    """The ``domain`` keys of every package in a name-to-package mapping that sits in ``holder`` under ``prefix``."""
+    """The ``domain`` keys of every package in a name-to-package mapping that sits in ``holder`` under ``prefix``.
+
+    ``holder`` is the path as the include chain names it; a package's own
+    ``!include`` is joined to its directory (D-28).
+    """
     found: list[DomainFile] = []
     for name, package in packages.items():
         tag = _tag_of(package)
         if tag is None:
             if isinstance(package, dict):
-                found.extend(DomainFile(holder, (*prefix, str(name), key)) for key in domain_keys(package, domain))
+                found.extend(
+                    DomainFile(_real(holder), (*prefix, str(name), key)) for key in domain_keys(package, domain)
+                )
             continue
-        where = f"{_rel(base, holder)} wires package '{name}'"
+        where = f"{_rel(base, _real(holder))} wires package '{name}'"
         if tag == "!include":
-            path = _follow(base, where, tag, str(package.value).strip(), strict=strict)
+            path = _follow(base, where, tag, str(package.value).strip(), os.path.dirname(holder), strict=strict)
             if path is not None:
-                found.extend(DomainFile(path, (key,)) for key in domain_keys(_read_package(base, path), domain))
+                found.extend(DomainFile(_real(path), (key,)) for key in domain_keys(_read_package(base, path), domain))
         elif strict:
             msg = f"{where} through '{tag} {getattr(package, 'value', '')}', which this route does not resolve; " + (
                 "read the files directly (GET /v1/config/file)."
@@ -440,7 +458,7 @@ def _packages_in(
     return found
 
 
-def _read_package(base: str | Path, path: Path) -> dict[str, Any]:
+def _read_package(base: str | Path, lexical: str) -> dict[str, Any]:
     """A package file's mapping; a file that is not YAML is a 422 naming it (D-23).
 
     It used to be swallowed as "unreadable, contributes nothing", which made a
@@ -448,6 +466,7 @@ def _read_package(base: str | Path, path: Path) -> dict[str, Any]:
     entries, and a create's duplicate check passed for an id the package holds.
     A missing file or a document that is not a mapping contributes nothing.
     """
+    path = _real(lexical)
     if not path.is_file():
         return {}
     data = parse_config(yaml, read_source(base, path), config_location(base, path))
@@ -526,22 +545,20 @@ def readable_domain_files(
     for key in keys:
         value = config[key]
         tag = _tag_of(value)
-        if tag is not None and (
-            tag == "!include" or tag in MERGE_DIR_TAGS or (tag == "!include_dir_list" and list_entries)
-        ):
+        kind = entry_kind(tag, list_shaped=list_entries)
+        if kind == "keyed":
+            found.append(DomainFile(_contained_path(base, CONFIGURATION_FILE), (key,)))
+        elif kind is not None and tag is not None:
             where = f"{CONFIGURATION_FILE} wires {domain} ('{key}:')"
-            target = _follow(base, where, tag, str(value.value).strip(), strict=strict)
+            target = _follow(base, where, tag, str(value.value).strip(), _config_dir(base), strict=strict)
             if target is None:
                 continue
-            if tag == "!include":
-                found.append(DomainFile(target))
+            if kind == "root":
+                found.append(DomainFile(_real(target)))
             else:
-                kind = "member" if tag in MERGE_DIR_TAGS else "single"
-                found.extend(DomainFile(path, kind=kind) for path in _dir_members(base, target))
-        elif tag is None:
-            found.append(DomainFile(_contained_path(base, CONFIGURATION_FILE), (key,)))
-        elif strict:
-            reason = UNRESOLVED_DIR_TAGS.get(tag, "this service does not resolve it")
+                found.extend(DomainFile(_real(path), kind=kind) for path in _dir_members(base, target))
+        elif strict and tag is not None:
+            reason = unresolved_reason(tag)
             msg = (
                 f"{CONFIGURATION_FILE} wires {domain} through '{key}: {tag} {value.value}', which this route does "
                 f"not resolve ({reason}). Reading the rest and leaving those entries out would report a partial "

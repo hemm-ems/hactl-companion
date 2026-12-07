@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fnmatch
 import os
 from pathlib import Path
 from typing import Any
@@ -14,7 +13,12 @@ from ruamel.yaml.nodes import MappingNode, Node
 from ruamel.yaml.representer import RoundTripRepresenter
 
 from companion import atomicio
-from companion.pathguard import confine, is_denied, is_denied_path
+from companion.includes import INCLUDE_TAGS as INCLUDE_TAGS
+from companion.includes import TAG_RULES, dir_members
+from companion.includes import UnknownIncludeTagError as UnknownIncludeTagError
+from companion.includes import claims_to_include as claims_to_include
+from companion.includes import include_dir_files as include_dir_files
+from companion.pathguard import confine, is_denied_path
 
 
 class CircularIncludeError(Exception):
@@ -166,31 +170,9 @@ def round_trip_yaml() -> YAML:
     return yaml
 
 
-class UnknownIncludeTagError(Exception):
-    """Raised for an include-family tag this resolver does not implement.
-
-    An include tag exists to pull file content into the document. If we do not
-    implement one, the content it names is simply absent from every answer built
-    on the resolved tree — and absence reads as "there is nothing there". That is
-    how ``!include_dir_merge_list`` made a whole split automation directory
-    invisible to ``ent related``, ``ref scan`` and ``config file`` (one of the
-    five root causes of hactl#81) while every test stayed green. Degrading was
-    the bug; failing loudly is the fix.
-    """
-
-
-# Every include-family tag Home Assistant defines, and which this resolver
-# implements. Enumerated rather than prefix-matched so that a *new* HA include
-# tag is an unknown tag (a loud error) instead of quietly matching nothing.
-INCLUDE_TAGS: frozenset[str] = frozenset(
-    {
-        "!include",
-        "!include_dir_list",
-        "!include_dir_merge_list",
-        "!include_dir_named",
-        "!include_dir_merge_named",
-    }
-)
+# The include vocabulary (INCLUDE_TAGS, claims_to_include, UnknownIncludeTagError)
+# and the directory-member rule live in companion.includes (C-23, D-28); this
+# module resolves them, and re-exports them for the callers that name them here.
 
 # HA tags that are known, carry no file content, and are deliberately left
 # unresolved — each for a reason recorded here rather than by omission:
@@ -272,88 +254,25 @@ def _represent_preserved_tag(representer: RoundTripRepresenter, data: PreservedT
 RoundTripRepresenter.add_representer(PreservedTag, _represent_preserved_tag)
 
 
-def include_dir_files(directory: Path, base: Path) -> list[Path]:
-    """The files an ``!include_dir_*`` tag expands to — the files HA reads, in HA's order.
-
-    Home Assistant's loader walks the directory *recursively*, skips every entry
-    whose name starts with a dot (files, and whole directories), and takes only
-    ``*.yaml``. Asked of a live instance rather than assumed, by
-    tests/integration/test_include_dir_oracle.py: from a probe tree HA loaded the
-    top-level file and the ones one and two directories down, and nothing from a
-    hidden directory, a hidden file or a ``.yml`` file.
-
-    This used to be ``iterdir()`` over ``.yaml``/``.yml``: one level deep, dotfiles
-    included, ``.yml`` included — wrong in both directions at once. A nested
-    split-config file was invisible to every answer built on the resolved tree
-    (and to ``ref replace``, which then left the old reference in it), while a
-    file HA never reads was shown as live config.
-
-    Order: a directory's own files first (sorted), then its subdirectories, each
-    the same way — ``os.walk`` top-down, which is what HA uses. HA leaves the
-    sibling-directory order to the filesystem; it is sorted here so that the one
-    thing it can decide (which of two same-named keys wins a merge) is at least
-    stable.
-
-    Only *which files* — deny-list filtering (``secrets.yaml``) stays with each
-    caller, which handles it in its own way.
-
-    Confined to ``base`` here, not only by the callers: a directory outside it is
-    refused (``ValueError``, as :meth:`YamlResolver._check_path` refuses a file)
-    rather than walked. ``realpath`` + ``startswith(base + os.sep)`` is the shape
-    CodeQL recognises as a path sanitizer; ``Path.resolve`` + ``is_relative_to``
-    is not, so the walk read as unchecked user input. A *file* that is a symlink
-    out of ``base`` is still listed — each caller refuses it loudly on read, and
-    dropping it here would make it look like it was never there.
-    """
-    root_base = os.path.realpath(base)
-    top = os.path.realpath(directory)
-    # Two checks. The first calls startswith on `top` itself — the form CodeQL's
-    # sanitizer model matches, and it has to be that variable, alone in its
-    # condition. It would let a `/config2` sibling pass for `/config`, so the
-    # second is the actual rule: base itself, or below base + separator.
-    msg = f"Path traversal not allowed: {directory}"
-    if not top.startswith(root_base):
-        raise ValueError(msg)
-    if top != root_base and not top.startswith(root_base + os.sep):
-        raise ValueError(msg)
-    if not os.path.isdir(top):
-        return []
-    found: list[Path] = []
-    for root, dirs, files in os.walk(top):
-        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
-        found.extend(
-            Path(os.path.realpath(os.path.join(root, name)))
-            for name in sorted(files)
-            if not name.startswith(".") and fnmatch.fnmatchcase(name, "*.yaml")
-        )
-    return found
-
-
-def claims_to_include(tag: str) -> bool:
-    """True if ``tag`` advertises that it pulls in content from elsewhere.
-
-    Drawn on the name because the name is all an unimplemented tag gives us, and
-    HA names this family by prefix (``!include``, ``!include_dir_*``). The line
-    is deliberately narrow: a tag has to say "include" to be treated as
-    content-bearing. Wrong in the permissive direction re-creates the bug that
-    hid a whole automation directory behind a tag nobody implemented.
-
-    The realistic case this exists for is *forward* compatibility, not exotic
-    user configs: today's HA refuses to load any tag outside
-    ``INCLUDE_TAGS | PRESERVED_TAGS`` (see the note there), so an unknown tag
-    can only reach us from an HA newer than this build. That is exactly when
-    silently resolving it to nothing would be most convincing and most wrong.
-    """
-    return tag.lstrip("!").lower().startswith("include")
+#: What :meth:`YamlResolver._read` answers for a directory member it skipped.
+_SKIPPED = object()
 
 
 class YamlResolver:
     """Resolves HA YAML !include directives, returning complete content."""
 
-    def __init__(self, base_path: str | Path) -> None:
+    def __init__(self, base_path: str | Path, *, lenient: bool = False) -> None:
+        """``lenient``: an include that cannot be read is skipped and recorded instead of failing the load.
+
+        For a reader that wants what it can get (``ent related``): one bad include
+        must not cost it every other file. The skips are in :attr:`skipped`.
+        """
         self._base = Path(base_path).resolve()
         self._yaml = round_trip_yaml()
         self._yaml.preserve_quotes = True
+        self._lenient = lenient
+        #: Config-relative locations of the includes left out of the last load, in order.
+        self.skipped: list[str] = []
 
     def _check_path(self, path: Path) -> Path:
         """Validate path is within base and not denied; return the confined path.
@@ -382,7 +301,8 @@ class YamlResolver:
             return self._parse(target, target)
 
         visited: set[str] = set()
-        return self._resolve_file(target, visited)
+        self.skipped = []
+        return self._resolve_file(self._base / rel_path, visited)
 
     def _location(self, path: Path) -> str:
         """``path`` as the config-relative location an error names."""
@@ -400,9 +320,14 @@ class YamlResolver:
         except YAMLError as exc:
             raise ConfigYamlError.from_error(self._location(path), exc) from exc
 
-    def _resolve_file(self, path: Path, visited: set[str]) -> Any:
-        """Load and recursively resolve a single YAML file."""
-        path = self._check_path(path)
+    def _resolve_file(self, lexical: Path, visited: set[str]) -> Any:
+        """Load and recursively resolve a single YAML file.
+
+        ``lexical`` is the file as the include chain names it; its includes are
+        joined to that name's directory, not the real file's, as Home Assistant
+        joins them (D-28, observed: a symlinked includer).
+        """
+        path = self._check_path(lexical)
         key = str(path)
         if key in visited:
             raise CircularIncludeError(self._location(path))
@@ -410,7 +335,7 @@ class YamlResolver:
 
         data = self._parse(path.read_text(encoding="utf-8"), path)
         if data is not None:
-            data = self._walk_and_resolve(data, path.parent, visited)
+            data = self._walk_and_resolve(data, lexical.parent, visited)
         visited.discard(key)
         return data
 
@@ -467,15 +392,16 @@ class YamlResolver:
            plain string here was finding #20: preserved correctly, quoted on
            the way out, and so changed in meaning by the rendering.
         """
-        if tag in INCLUDE_TAGS:
+        rule = TAG_RULES.get(tag)
+        if rule is not None:
             path = context_dir / value.strip()
-            if tag == "!include":
+            if not rule.directory:
                 return self._include_file(path, visited)
-            if tag == "!include_dir_named":
+            if rule.placement == "named":
                 return self._include_dir_named(path, visited)
-            if tag == "!include_dir_list":
+            if rule.placement == "indexed":
                 return self._include_dir_list(path, visited)
-            if tag == "!include_dir_merge_list":
+            if rule.collection == "list":
                 return self._include_dir_merge_list(path, visited)
             return self._include_dir_merge_named(path, visited)
 
@@ -492,34 +418,58 @@ class YamlResolver:
 
     def _include_file(self, path: Path, visited: set[str]) -> Any:
         """Resolve !include <path> — inline file content."""
-        resolved = self._check_path(path)
-        if not resolved.is_file():
-            msg = f"Included file not found: {path}"
-            raise FileNotFoundError(msg)
-        return self._resolve_file(resolved, visited)
+        return self._read(path, visited, None)
+
+    def _read(self, path: Path, visited: set[str], absent: Any) -> Any:
+        """One included file, resolved; ``absent`` if it is skipped (lenient only, recorded)."""
+        try:
+            resolved = self._check_path(path)
+            if not resolved.is_file():
+                msg = f"Included file not found: {path}"
+                raise FileNotFoundError(msg)
+            return self._resolve_file(path, visited)
+        except (PermissionError, ValueError, FileNotFoundError, CircularIncludeError):
+            if not self._lenient:
+                raise
+            self.skipped.append(self._location(path))
+            return absent
+
+    def _members(self, dir_path: Path) -> list[Path]:
+        """The files a directory include of ``dir_path`` loads, as the chain names them (D-28).
+
+        :func:`companion.includes.dir_members`: recursive, dot-names and
+        ``secrets.yaml`` skipped. The directory is confined first; a member
+        symlinked out of the config directory is refused when it is read.
+        """
+        if not self._check_path(dir_path).is_dir():
+            return []
+        members: list[Path] = []
+        for member in dir_members(str(dir_path), str(self._base)):
+            # Listed under another name, `secrets.yaml` is a member Home Assistant
+            # loads (it skips the listed name only) and the path guard will not read
+            # (C-3). It is left out and recorded, as the old listing left it out;
+            # refusing the whole read for it would hide every other file.
+            if is_denied_path(Path(os.path.realpath(member)), self._base):
+                self.skipped.append(self._location(Path(member)))
+                continue
+            members.append(Path(member))
+        return members
 
     def _include_dir_named(self, dir_path: Path, visited: set[str]) -> dict[str, Any]:
         """Resolve !include_dir_named <dir> — files become named dict entries."""
-        resolved = self._check_path(dir_path)
-        if not resolved.is_dir():
-            return {}
         result: dict[str, Any] = {}
-        for f in include_dir_files(resolved, self._base):
-            if not is_denied(f.name):
-                name = f.stem
-                content = self._resolve_file(f, visited)
-                result[name] = content
+        for f in self._members(dir_path):
+            content = self._read(f, visited, _SKIPPED)
+            if content is not _SKIPPED:
+                result[f.stem] = content
         return result
 
     def _include_dir_list(self, dir_path: Path, visited: set[str]) -> list[Any]:
         """Resolve !include_dir_list <dir> — files become list items."""
-        resolved = self._check_path(dir_path)
-        if not resolved.is_dir():
-            return []
         result: list[Any] = []
-        for f in include_dir_files(resolved, self._base):
-            if not is_denied(f.name):
-                content = self._resolve_file(f, visited)
+        for f in self._members(dir_path):
+            content = self._read(f, visited, _SKIPPED)
+            if content is not _SKIPPED:
                 result.append(content)
         return result
 
@@ -532,18 +482,14 @@ class YamlResolver:
         resolved to the bare directory string, so every automation in a split
         layout was invisible to `ent related`, `ref scan` and `config file`.
         """
-        resolved = self._check_path(dir_path)
-        if not resolved.is_dir():
-            return []
         result: list[Any] = []
-        for f in include_dir_files(resolved, self._base):
-            if not is_denied(f.name):
-                content = self._resolve_file(f, visited)
-                # A file holding anything but a list contributes nothing: HA's
-                # loader drops it (tests/integration/test_include_dir_oracle.py
-                # — a single automation written as a mapping was not loaded).
-                if isinstance(content, list):
-                    result.extend(content)
+        for f in self._members(dir_path):
+            content = self._read(f, visited, _SKIPPED)
+            # A file holding anything but a list contributes nothing: HA's
+            # loader drops it (tests/integration/test_include_dir_oracle.py
+            # — a single automation written as a mapping was not loaded).
+            if isinstance(content, list):
+                result.extend(content)
         return result
 
     def _include_dir_merge_named(self, dir_path: Path, visited: set[str]) -> dict[str, Any]:
@@ -555,15 +501,11 @@ class YamlResolver:
         script key into two files, and HA dropped the first file's ``alias``
         while this resolver combined both.
         """
-        resolved = self._check_path(dir_path)
-        if not resolved.is_dir():
-            return {}
         result: dict[str, Any] = {}
-        for f in include_dir_files(resolved, self._base):
-            if not is_denied(f.name):
-                content = self._resolve_file(f, visited)
-                if isinstance(content, dict):
-                    result.update(content)
+        for f in self._members(dir_path):
+            content = self._read(f, visited, _SKIPPED)
+            if isinstance(content, dict):
+                result.update(content)
         return result
 
     def dump_to_string(self, data: Any) -> str:

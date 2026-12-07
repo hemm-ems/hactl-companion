@@ -483,7 +483,7 @@ So for **every** entry in `ENDPOINT_META`:
    the complement.
 
 Exemptions must be loud and enumerated, never silent. `UNDRIVEN` is currently
-**empty** — all 37 routes are drivable in the unit tier, WireGuard included
+**empty** — every route is drivable in the unit tier, WireGuard included
 (its `wg`/`wg-quick` calls and monitor registry are substituted; the field
 contract on a real WireGuard stack is additionally checked by the `test-wg`
 tier). Both exemption tables are kept honest from both sides: an entry naming a
@@ -992,6 +992,59 @@ validation lines and names the backup, and the other writer's bytes stay
   `::test_a_block_removal_rollback_never_overwrites_a_write_made_outside` (the
   guard `DELETE /v1/config/helper` shares), `::test_a_removal_whose_manifest_cannot_be_written_is_moved_back`,
   `::test_a_write_that_cannot_get_the_lock_answers_503_and_writes_nothing`
+
+## C-23 — One include graph, read by Home Assistant's rules
+
+Every reader of the include graph takes its rules from `companion.includes`
+(D-28): which tags exist (`TAG_RULES`), which files a directory include loads
+(`dir_members`: recursive, `*.yaml`, dot-names and `secrets.yaml` skipped),
+where a member's content lands, how a domain key's include holds entries
+(`entry_kind`), and the walk itself (`walk`). Those readers are `ref scan`,
+the load graph and mounts behind `config rm` / `block rm`, the
+`config file?resolve=true` resolver, the C-15 domain read and `ent related`'s
+automation attribution. An include is joined to the directory of the name the
+chain used, not the real file's (a symlinked includer), and a directory
+include never loads a member listed as `secrets.yaml`; both were observed in
+Home Assistant, not assumed. The joined path is never normalized: `..` behind a
+directory symlink is the parent of where the link points, as the kernel
+resolves it (observed), and confinement checks that same path. A member that
+is `secrets.yaml` under another name is loaded by HA but refused by the path
+guard (C-3): readers record it as skipped rather than fail the whole read. Where readers differ on purpose, the difference is a parameter of the
+one walk: `once` (each file once, or once per mount), `parse` (the plain
+loader for the load graph, since HA refuses a tagged merge key; the
+merge-tolerant one for search) and the observer (what a skipped or followed
+include records).
+
+- Enforced by: `tests/test_includes.py` (every reader against one fixture with
+  every tag, a symlinked includer, a directory symlink with `..` one and two
+  levels up, hidden files and directories, a `.yml` member, a target outside
+  the config directory, a cycle, a `secrets.yaml` member and a member linked
+  to one: same files, same resolved content; `entry_kind` table;
+  `::test_no_module_but_includes_spells_a_directory_include_tag`, a
+  token scan of `src/companion` — equal to or starting like a directory tag —
+  proven red by planted copies),
+  `tests/integration/test_include_dir_oracle.py` (the rules asked of a live
+  Home Assistant: `sub/secrets.yaml` not loaded;
+  `TestIncludeContextMatchesHomeAssistant`,
+  `TestDotDotThroughADirectoryLinkMatchesHomeAssistant`,
+  `TestSecretsUnderAnotherNameMatchesHomeAssistant`)
+
+## C-24 — Routes depend on the core, never the other way, and never on each other
+
+`companion.routes.*` may import any core module; no core module imports a
+route module (only `server` registers them), and nothing but the entry point
+imports `server` — its exemption would otherwise also cover a core → `server`
+→ routes chain; route modules never import each other; `companion.domains`, which holds every domain name, conventional file
+and shape the routes and the core share, imports nothing from the package.
+`RouteDef` is defined once, in `companion.routes` (D-29). A name two route
+modules need goes to a core module or to `domains`, which is how
+`blockrm` → `routes.helpers` (a cycle) and `routes.wiring` → four sibling
+route modules were removed.
+
+- Enforced by: `.importlinter`, run by `make lint` and the CI lint job
+  (`lint-imports`), and `tests/test_layering.py` (the tree keeps the contract;
+  each of the four contracts goes red on a copy with one forbidden import
+  planted, two of them the imports D-29 removed)
 
 ---
 

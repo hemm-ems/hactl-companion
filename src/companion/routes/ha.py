@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
 
 from aiohttp import web
 
 from companion import core_api
+from companion.routes import RouteDef
 
 ALLOWED_DOMAINS: set[str] = {
     "automation",
@@ -31,13 +31,6 @@ ALLOWED_DOMAINS: set[str] = {
 }
 
 _DOMAIN_RE = re.compile(r"^[a-z][a-z0-9_]*$")
-
-
-@dataclass
-class RouteDef:
-    method: str
-    path: str
-    handler: object
 
 
 async def post_reload(request: web.Request) -> web.Response:

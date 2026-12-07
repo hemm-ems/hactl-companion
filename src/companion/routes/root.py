@@ -2,18 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 from aiohttp import web
 
 from companion import __version__
-
-
-@dataclass
-class RouteDef:
-    method: str
-    path: str
-    handler: object
+from companion.routes import RouteDef
 
 
 async def get_root(request: web.Request) -> web.Response:

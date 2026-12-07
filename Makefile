@@ -1,7 +1,7 @@
 COMPOSE_FILE := docker-compose.integration.yaml
 WG_COMPOSE_FILE := docker-compose.wireguard.yaml
 
-.PHONY: test test-int test-wg lint lint-workflows check-markers fmt clean spec
+.PHONY: test test-int test-wg lint lint-workflows check-markers fmt clean spec readme
 
 # check-markers — a [NEEDS ORACLE: ...] marker records an assumption about HA
 # that has not been verified against a live instance. Markers may exist on a
@@ -58,12 +58,16 @@ lint: check-markers
 	uv run ruff check src/ tests/
 	uv run ruff format --check src/ tests/
 	uv run mypy
+	uv run lint-imports --no-cache
 
 fmt:
 	uv run ruff format src/ tests/
 
 spec:
 	uv run python -c "from companion.openapi import write_spec; write_spec()"
+
+readme:
+	uv run python -c "from companion.openapi import write_readme; write_readme()"
 
 clean:
 	docker compose -f $(COMPOSE_FILE) down -v 2>nul || true

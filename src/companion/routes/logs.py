@@ -4,21 +4,14 @@ from __future__ import annotations
 
 import re
 import time
-from dataclasses import dataclass
 
 from aiohttp import web
 
 from companion import logbuffer
+from companion.routes import RouteDef
 
 _SINCE_RE = re.compile(r"^\s*(\d+)\s*([smhd])\s*$", re.IGNORECASE)
 _SINCE_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
-
-
-@dataclass
-class RouteDef:
-    method: str
-    path: str
-    handler: object
 
 
 def _parse_since(value: str | None) -> float | None:

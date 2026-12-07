@@ -36,10 +36,11 @@ from ruamel.yaml.error import YAMLError
 
 from companion import atomicio, surgical
 from companion.backups import BACKUP_DIRNAME
+from companion.domains import HELPER_DOMAINS
+from companion.includes import include_tag
 from companion.loadgraph import Mount, load_mounts
 from companion.paths import hactl_dir
-from companion.refscan import include_tag, render_path
-from companion.routes.helpers import ALLOWED_DOMAINS as HELPER_DOMAINS
+from companion.refscan import render_path
 from companion.yaml_resolver import round_trip_yaml
 
 #: The config files this route edits. Anything else is not YAML Home Assistant could load.

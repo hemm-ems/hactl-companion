@@ -11,8 +11,6 @@ the error envelope (C-8) all come from the app, not from this handler.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 from aiohttp import web
 
 from companion.mentions import check_ids
@@ -20,13 +18,7 @@ from companion.params import parse_bool_param
 from companion.refgrep import GrepHit, GrepRequestError, grep_config
 from companion.refscan import SkipLog, skipped_fields
 from companion.refsources import SearchedLog, check_sources
-
-
-@dataclass
-class RouteDef:
-    method: str
-    path: str
-    handler: object
+from companion.routes import RouteDef
 
 
 async def get_ref_grep(request: web.Request) -> web.Response:

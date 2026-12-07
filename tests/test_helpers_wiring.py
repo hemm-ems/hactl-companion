@@ -25,7 +25,8 @@ from pathlib import Path
 import pytest
 from aiohttp.test_utils import TestClient
 
-from companion.wiring import UNRESOLVED_DIR_TAGS, readable_domain_files
+from companion.includes import UNRESOLVED_DIR_TAGS
+from companion.wiring import readable_domain_files
 
 # Every wiring, and where each one puts `outdoor_temp`.
 INLINE = """\

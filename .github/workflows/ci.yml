@@ -47,6 +47,7 @@ jobs:
       - run: uv run ruff check src/ tests/
       - run: uv run ruff format --check src/ tests/
       - run: uv run mypy
+      - run: uv run lint-imports --no-cache
 
   test:
     name: Unit Tests
@@ -134,6 +135,72 @@ jobs:
         run: make test-wg
 
   # ---------------------------------------------------------------------------
+  # Old against new (D-30). Every user runs a RELEASED hactl against whatever
+  # companion the add-on store installed, so a change is checked against the
+  # last release twice: its spec against the last release's (no breaking change
+  # the PR did not name, with its reason, in openapi/oasdiff-ignore.txt), and
+  # the last released hactl's companion tier against this companion.
+  # ---------------------------------------------------------------------------
+  compat-spec:
+    name: Spec Compatibility (vs last release)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - run: go install github.com/oasdiff/oasdiff@v1.42.0
+      - name: oasdiff breaking against the last release's spec
+        run: |
+          tag=$(git tag --list 'v*' --sort=-v:refname | head -n 1)
+          if [ -z "$tag" ]; then
+            echo "::error::no release tag found to compare against"
+            exit 1
+          fi
+          echo "::notice::comparing the spec with ${tag}"
+          git show "${tag}:openapi/companion-v1.yaml" > "$RUNNER_TEMP/released.yaml"
+          "$(go env GOPATH)/bin/oasdiff" breaking "$RUNNER_TEMP/released.yaml" openapi/companion-v1.yaml \
+            --fail-on ERR --err-ignore openapi/oasdiff-ignore.txt
+
+  compat-hactl:
+    name: Released hactl against this companion
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: companion-src
+      - name: Resolve the latest hactl release
+        id: hactl
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --repo hemm-ems/hactl --json tagName --jq .tagName)
+          if [ -z "$tag" ]; then
+            echo "::error::could not resolve hactl's latest release"
+            exit 1
+          fi
+          echo "::notice::running hactl ${tag}'s companion tier against this companion"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: hemm-ems/hactl
+          ref: ${{ steps.hactl.outputs.tag }}
+          path: hactl
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: hactl/go.mod
+          cache-dependency-path: hactl/go.sum
+      - name: Run the released hactl's companion tier
+        working-directory: hactl
+        run: make test-companion
+        env:
+          COMPANION_SRC: ${{ github.workspace }}/companion-src
+
+  # ---------------------------------------------------------------------------
   # gates — the single required check.
   #
   # This aggregator exists so branch protection can require ONE check that
@@ -156,6 +223,8 @@ jobs:
       - docker
       - test-integration
       - test-wireguard
+      - compat-spec
+      - compat-hactl
     steps:
       - name: Verify every gate succeeded
         run: |
@@ -168,6 +237,8 @@ jobs:
             [docker]="${{ needs.docker.result }}"
             [test-integration]="${{ needs.test-integration.result }}"
             [test-wireguard]="${{ needs.test-wireguard.result }}"
+            [compat-spec]="${{ needs.compat-spec.result }}"
+            [compat-hactl]="${{ needs.compat-hactl.result }}"
           )
           failed=0
           for job in "${!results[@]}"; do
