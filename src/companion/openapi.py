@@ -1371,10 +1371,12 @@ def _typed_read_desc(domain: str, list_shaped: bool) -> str:
     return (
         f"Reads every file Home Assistant reads for `{domain}`: the `!include` target, the domain written out "
         f"inline in `configuration.yaml`, each `*.yaml` under an `!include_dir_merge_*` directory (walked "
-        f"recursively), {dir_list}and every package file reached through `homeassistant: packages:` (C-15). "
-        f"409 naming the key when `{domain}` is wired through {unresolved}, which this route does not resolve — "
-        f"never a partial answer or a fallback file (D-27). The conventional file is read only when "
-        f"`configuration.yaml` has no `{domain}` key."
+        f"recursively), {dir_list}and every package under `homeassistant: packages:`, in each form Home "
+        f"Assistant honours (C-15). 409 naming the key when `{domain}` is wired through {unresolved}, or through "
+        f"an include outside the config directory or of a denied file, which this route does not follow — never a "
+        f"partial answer or a fallback file (D-27). 422 naming the file when `configuration.yaml` or a file it "
+        f"reaches cannot be read as config (D-23). The conventional file is read only when `configuration.yaml` "
+        f"has no `{domain}` key."
     )
 
 

@@ -130,6 +130,33 @@ def _layout(family: Family, name: str) -> tuple[dict[str, str], str]:
             "c15pkg/probe.yaml": _dump({domain: family.collection(PROBE)}),
             **leftover,
         }, "c15pkg/probe.yaml"
+    # The other package forms (#194 review): under every one of them except
+    # `!include_dir_named` the top-level keys are PACKAGE NAMES, and the
+    # domain's config sits one level further down.
+    if name == "package-include":
+        return {
+            "configuration.yaml": "homeassistant:\n  packages: !include c15pkgs.yaml\n",
+            "c15pkgs.yaml": _dump({"c15": {domain: family.collection(PROBE)}}),
+            **leftover,
+        }, "c15pkgs.yaml"
+    if name == "package-merge-named":
+        return {
+            "configuration.yaml": "homeassistant:\n  packages: !include_dir_merge_named c15pkg\n",
+            "c15pkg/nested/probe.yaml": _dump({"c15": {domain: family.collection(PROBE)}}),
+            **leftover,
+        }, "c15pkg/nested/probe.yaml"
+    if name == "package-inline":
+        return {
+            "configuration.yaml": _dump({"homeassistant": {"packages": {"c15": {domain: family.collection(PROBE)}}}}),
+            **leftover,
+        }, "configuration.yaml"
+    if name == "package-per-include":
+        # Home Assistant's documented first example: `packages: {pack_1: !include file}`.
+        return {
+            "configuration.yaml": "homeassistant:\n  packages:\n    c15: !include c15p.yaml\n",
+            "c15p.yaml": _dump({domain: family.collection(PROBE)}),
+            **leftover,
+        }, "c15p.yaml"
     if name == "dir-list":
         return {
             "configuration.yaml": f"{domain}: !include_dir_list c15dir\n",
@@ -155,6 +182,10 @@ LAYOUTS: dict[str, str] = {
     "merge-dir": "write",
     "inline": "refuse",
     "package": "refuse",
+    "package-include": "refuse",
+    "package-merge-named": "refuse",
+    "package-inline": "refuse",
+    "package-per-include": "refuse",
     "dir-list": "refuse",
     "dir-named": "unresolved",
 }
@@ -344,3 +375,216 @@ async def test_every_typed_route_answers_from_where_the_entry_is(
     assert resp.status == 409, f"{layout}: {role} answered {resp.status}: {text}"
     assert Path(home).name in text, f"the refusal does not name {home}: {text}"
     assert _snapshot(tmp_path) == before, "a refused write changed a file"
+
+
+# ---------------------------------------------------------------------------
+# what the read cannot follow, and what it cannot parse (#194 review)
+# ---------------------------------------------------------------------------
+
+STRICT_FAMILIES = ("automations", "scripts", "templates")
+PACKAGE_LAYOUTS = ("package", "package-include", "package-merge-named", "package-inline", "package-per-include")
+
+
+def _route(family_name: str, role: str) -> tuple[str, str]:
+    (key,) = [key for key, (fam, r) in TYPED.items() if fam == family_name and r == role]
+    return key
+
+
+def _empty(family: Family) -> str:
+    return "[]\n" if family.shape is list else "{}\n"
+
+
+def _unresolvable(family: Family, case: str) -> tuple[dict[str, str], str]:
+    """``(files, what the refusal must name)`` for an include the read may not follow."""
+    domain = family.domain
+    probe = _dump(family.collection(PROBE))
+    if case == "outside":
+        return {"configuration.yaml": f"{domain}: !include ../c15_outside.yaml\n"}, "../c15_outside.yaml"
+    if case == "denied":
+        return {"configuration.yaml": f"{domain}: !include secrets.yaml\n", "secrets.yaml": probe}, "secrets.yaml"
+    if case == "outside-dir":
+        tag = "!include_dir_merge_list" if family.shape is list else "!include_dir_merge_named"
+        return {"configuration.yaml": f"{domain}: {tag} ../c15_outdir\n"}, "../c15_outdir"
+    if case == "packages-outside":
+        return {
+            "configuration.yaml": f"homeassistant:\n  packages: !include ../c15_p.yaml\n{domain}: !include c15.yaml\n",
+            "c15.yaml": probe,
+        }, "../c15_p.yaml"
+    if case == "package-member-outside":
+        return {
+            "configuration.yaml": (
+                f"homeassistant:\n  packages:\n    c15: !include ../c15_p.yaml\n{domain}: !include c15.yaml\n"
+            ),
+            "c15.yaml": probe,
+        }, "../c15_p.yaml"
+    raise AssertionError(case)
+
+
+@pytest.mark.parametrize("role", sorted(SWEPT_ROLES))
+@pytest.mark.parametrize("case", ["outside", "denied", "outside-dir", "packages-outside", "package-member-outside"])
+@pytest.mark.parametrize("family_name", STRICT_FAMILIES)
+async def test_an_include_the_read_may_not_follow_is_refused_naming_it(
+    tmp_path: Path, layout_client: Callable[[dict[str, str]], Any], family_name: str, case: str, role: str
+) -> None:
+    """An include outside the config directory, or of a denied file, is a 409 naming it — never a 500, never skipped.
+
+    Skipping it would report a partial view as the whole (D-27), and a 5xx is
+    retried three times by hactl for a config that does not change in between.
+    """
+    family = FAMILIES[family_name]
+    files, named = _unresolvable(family, case)
+    client = await layout_client(files)
+    before = _snapshot(tmp_path)
+    method, path = _route(family_name, role)
+    resp = await _send(client, method, path, family, role)
+    text = await resp.text()
+    assert resp.status == 409, f"{case}: {role} answered {resp.status}: {text}"
+    assert named in text, f"the refusal does not name {named}: {text}"
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("layout", PACKAGE_LAYOUTS)
+@pytest.mark.parametrize("family_name", list(FAMILIES))
+async def test_a_package_file_that_is_not_yaml_is_422_naming_it(
+    tmp_path: Path, layout_client: Callable[[dict[str, str]], Any], family_name: str, layout: str
+) -> None:
+    """A broken package is not an empty one: a listing of 200 [] would let a duplicate create through (D-23)."""
+    family = FAMILIES[family_name]
+    files, home = _layout(family, layout)
+    if home == "configuration.yaml":
+        pytest.skip("a broken configuration.yaml is the next test's")
+    files[home] = files[home] + "  - : : bad: [\n"
+    client = await layout_client(files)
+    method, path = _route(family_name, "list")
+    resp = await _send(client, method, path, family, "list")
+    text = await resp.text()
+    assert resp.status == 422, f"{resp.status}: {text}"
+    assert Path(home).name in text, text
+
+
+BROKEN_CONFIGURATION = {
+    # Home Assistant loads this one (last key wins, with a warning; asked of a
+    # live instance by tests/integration/test_c15_config_oracles.py); ruamel
+    # refuses it, and a read that then fell back to the conventional file
+    # listed — and DELETE edited — a file nothing proves Home Assistant reads.
+    "duplicate-key": lambda d: f"{d}: !include c15.yaml\n{d}: !include c15.yaml\n",
+    "not-yaml": lambda d: f"{d}: !include c15.yaml\nbad: [\n",
+}
+
+
+@pytest.mark.parametrize("role", sorted(SWEPT_ROLES))
+@pytest.mark.parametrize("broken", list(BROKEN_CONFIGURATION))
+@pytest.mark.parametrize("family_name", list(FAMILIES))
+async def test_an_unparseable_configuration_is_422_not_the_conventional_file(
+    tmp_path: Path, layout_client: Callable[[dict[str, str]], Any], family_name: str, broken: str, role: str
+) -> None:
+    family = FAMILIES[family_name]
+    files = {
+        "configuration.yaml": BROKEN_CONFIGURATION[broken](family.domain),
+        "c15.yaml": _dump(family.collection(PROBE)),
+        family.conventional: _dump(family.collection(PROBE)),
+    }
+    client = await layout_client(files)
+    before = _snapshot(tmp_path)
+    method, path = _route(family_name, role)
+    resp = await _send(client, method, path, family, role)
+    text = await resp.text()
+    assert resp.status == 422, f"{broken}: {role} answered {resp.status}: {text}"
+    assert "configuration.yaml" in text, text
+    assert _snapshot(tmp_path) == before
+
+
+CREATES: dict[str, tuple[dict[str, str], str]] = {
+    "automations": ({}, f"id: {PROBE}\nalias: C15 New\ntrigger: []\naction: []\n"),
+    "scripts": ({}, f"{PROBE}:\n  sequence: []\n"),
+    "templates": ({"domain": "sensor"}, f"unique_id: {PROBE}\nname: C15 New\nstate: '1'\n"),
+    "helpers": ({"domain": "input_boolean"}, f"{PROBE}:\n  name: C15 New\n"),
+}
+
+
+@pytest.mark.parametrize("layout", PACKAGE_LAYOUTS)
+@pytest.mark.parametrize("family_name", list(FAMILIES))
+async def test_a_create_of_an_id_a_package_holds_is_a_conflict(
+    tmp_path: Path, layout_client: Callable[[dict[str, str]], Any], family_name: str, layout: str
+) -> None:
+    """The create's target is one file; its "does this exist?" is a read of every file (D-25)."""
+    family = FAMILIES[family_name]
+    files, _home = _layout(family, layout)
+    files["configuration.yaml"] = (
+        files["configuration.yaml"].rstrip("\n") + f"\n{family.domain}: !include c15new.yaml\n"
+    )
+    files["c15new.yaml"] = _empty(family)
+    client = await layout_client(files)
+    before = _snapshot(tmp_path)
+    _method, path = _route(family_name, "create")
+    params, body = CREATES[family_name]
+    resp = await client.post(path, params=params, data=body, headers={"Authorization": f"Bearer {TEST_TOKEN}"})
+    text = await resp.text()
+    assert resp.status == 409, f"{layout}: create answered {resp.status}: {text}"
+    assert _snapshot(tmp_path) == before
+
+
+# ---------------------------------------------------------------------------
+# automation ids are strings (#194 review)
+# ---------------------------------------------------------------------------
+
+NUMERIC = "1700000000000"
+
+
+async def test_an_unquoted_numeric_automation_id_is_one_id(
+    tmp_path: Path, layout_client: Callable[[dict[str, str]], Any]
+) -> None:
+    """Home Assistant reads `id: 1700000000000` as the string "1700000000000"; so does every route."""
+    client = await layout_client(
+        {
+            "configuration.yaml": "automation: !include automations.yaml\n",
+            "automations.yaml": f"- id: {NUMERIC}\n  alias: Num\n  trigger: []\n  action: []\n",
+        }
+    )
+    headers = {"Authorization": f"Bearer {TEST_TOKEN}"}
+    listed = await client.get("/v1/config/automations", headers=headers)
+    assert (await listed.json())["automations"][0]["id"] == NUMERIC
+    got = await client.get("/v1/config/automation", params={"id": NUMERIC}, headers=headers)
+    assert got.status == 200, await got.text()
+    assert (await got.json())["id"] == NUMERIC
+    before = _snapshot(tmp_path)
+    created = await client.post(
+        "/v1/config/automation", data=f"id: '{NUMERIC}'\nalias: X\ntrigger: []\naction: []\n", headers=headers
+    )
+    assert created.status == 409, await created.text()
+    assert _snapshot(tmp_path) == before
+
+
+async def test_an_update_may_not_take_an_id_another_automation_holds(
+    tmp_path: Path, layout_client: Callable[[dict[str, str]], Any]
+) -> None:
+    """PUT renaming onto an id another file holds would leave two automations HA cannot tell apart."""
+    client = await layout_client(
+        {
+            "configuration.yaml": (
+                "automation: !include automations.yaml\nautomation more: !include_dir_merge_list more\n"
+            ),
+            "automations.yaml": "- id: first\n  alias: First\n  trigger: []\n  action: []\n",
+            "more/m.yaml": "- id: second\n  alias: Second\n  trigger: []\n  action: []\n",
+        }
+    )
+    headers = {"Authorization": f"Bearer {TEST_TOKEN}"}
+    before = _snapshot(tmp_path)
+    resp = await client.put(
+        "/v1/config/automation",
+        params={"id": "first", "dry_run": "false"},
+        data="id: second\nalias: First\ntrigger: []\naction: []\n",
+        headers=headers,
+    )
+    text = await resp.text()
+    assert resp.status == 409, text
+    assert "more/m.yaml" in text, text
+    assert _snapshot(tmp_path) == before
+    assert (tmp_path / "more/m.yaml").read_bytes() == before["more/m.yaml"]
+    ok = await client.put(
+        "/v1/config/automation",
+        params={"id": "first", "dry_run": "false"},
+        data="id: first\nalias: First renamed\ntrigger: []\naction: []\n",
+        headers=headers,
+    )
+    assert ok.status == 200, await ok.text()

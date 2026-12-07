@@ -2075,10 +2075,13 @@ paths:
         target, the domain written out inline in `configuration.yaml`, each `*.yaml`
         under an `!include_dir_merge_*` directory (walked recursively), each file
         of an `!include_dir_list` directory (one entry per file), and every package
-        file reached through `homeassistant: packages:` (C-15). 409 naming the key
-        when `template` is wired through `!include_dir_named`, which this route does
-        not resolve — never a partial answer or a fallback file (D-27). The conventional
-        file is read only when `configuration.yaml` has no `template` key.'
+        under `homeassistant: packages:`, in each form Home Assistant honours (C-15).
+        409 naming the key when `template` is wired through `!include_dir_named`,
+        or through an include outside the config directory or of a denied file, which
+        this route does not follow — never a partial answer or a fallback file (D-27).
+        422 naming the file when `configuration.yaml` or a file it reaches cannot
+        be read as config (D-23). The conventional file is read only when `configuration.yaml`
+        has no `template` key.'
   /v1/config/template:
     get:
       summary: Get single template definition
@@ -2345,11 +2348,13 @@ paths:
       description: 'Reads every file Home Assistant reads for `script`: the `!include`
         target, the domain written out inline in `configuration.yaml`, each `*.yaml`
         under an `!include_dir_merge_*` directory (walked recursively), and every
-        package file reached through `homeassistant: packages:` (C-15). 409 naming
-        the key when `script` is wired through `!include_dir_named` or `!include_dir_list`,
-        which this route does not resolve — never a partial answer or a fallback file
-        (D-27). The conventional file is read only when `configuration.yaml` has no
-        `script` key.'
+        package under `homeassistant: packages:`, in each form Home Assistant honours
+        (C-15). 409 naming the key when `script` is wired through `!include_dir_named`
+        or `!include_dir_list`, or through an include outside the config directory
+        or of a denied file, which this route does not follow — never a partial answer
+        or a fallback file (D-27). 422 naming the file when `configuration.yaml` or
+        a file it reaches cannot be read as config (D-23). The conventional file is
+        read only when `configuration.yaml` has no `script` key.'
   /v1/config/script:
     get:
       summary: Get single script definition
@@ -2535,10 +2540,13 @@ paths:
         target, the domain written out inline in `configuration.yaml`, each `*.yaml`
         under an `!include_dir_merge_*` directory (walked recursively), each file
         of an `!include_dir_list` directory (one entry per file), and every package
-        file reached through `homeassistant: packages:` (C-15). 409 naming the key
-        when `automation` is wired through `!include_dir_named`, which this route
-        does not resolve — never a partial answer or a fallback file (D-27). The conventional
-        file is read only when `configuration.yaml` has no `automation` key.'
+        under `homeassistant: packages:`, in each form Home Assistant honours (C-15).
+        409 naming the key when `automation` is wired through `!include_dir_named`,
+        or through an include outside the config directory or of a denied file, which
+        this route does not follow — never a partial answer or a fallback file (D-27).
+        422 naming the file when `configuration.yaml` or a file it reaches cannot
+        be read as config (D-23). The conventional file is read only when `configuration.yaml`
+        has no `automation` key.'
   /v1/config/automation:
     get:
       summary: Get single automation definition

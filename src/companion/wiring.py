@@ -309,20 +309,39 @@ class DomainFile:
         return f"DomainFile({self.path.name!r}, {self.key_path!r}, {self.kind!r})"
 
 
-def _dir_members(base: str | Path, relative: str) -> list[Path]:
-    """Every file a directory include reads, by HA's rules.
+def _dir_members(base: str | Path, root: Path) -> list[Path]:
+    """Every file a directory include of ``root`` reads, by HA's rules.
 
     ``annotatedyaml.loader._find_files``, via :func:`yaml_resolver.include_dir_files`
     — the one place that rule lives, shared with the resolver and ``ref scan``
     (it used to be restated here, and the resolver's copy had drifted to one
-    level deep). HA additionally skips ``secrets.yaml``.
+    level deep). HA additionally skips ``secrets.yaml``. ``root`` has been
+    through :func:`_follow` already, so it is inside the config directory.
     """
-    try:
-        root = _contained_path(base, relative)
-    except NotWiredError:
-        return []
     found = [path for path in include_dir_files(root, Path(base)) if path.name != "secrets.yaml"]
     return [path for path in found if _is_readable(base, path)]
+
+
+def _follow(base: str | Path, where: str, tag: str, target: str, *, strict: bool) -> Path | None:
+    """The path an include names, or what a read does when it may not go there.
+
+    An include outside the config directory, or of a denied file
+    (``secrets.yaml``), is one the path guard will not read (C-3). A strict read
+    refuses (D-27: leaving the entries out would report a partial view as the
+    whole; a 5xx would be retried for a config that does not change), naming
+    the include; the lenient read skips it, as it skips every include it cannot
+    follow.
+    """
+    try:
+        return _contained_path(base, target)
+    except NotWiredError as exc:
+        if not strict:
+            return None
+        msg = (
+            f"{where} through '{tag} {target}', which this route does not follow: {exc}. Reading the rest and "
+            f"leaving those entries out would report a partial view as the whole."
+        )
+        raise UnresolvedWiringError(msg) from exc
 
 
 def _is_readable(base: str | Path, path: Path) -> bool:
@@ -331,14 +350,26 @@ def _is_readable(base: str | Path, path: Path) -> bool:
     return is_within(path, base_path) and not is_denied_path(path, base_path)
 
 
-def _package_files(base: str | Path, config: dict[str, Any], domain: str) -> list[DomainFile]:
+def _package_files(base: str | Path, config: dict[str, Any], domain: str, *, strict: bool) -> list[DomainFile]:
     """Files reached through ``homeassistant: packages:`` that configure ``domain``.
 
     The fourth way a domain gets into Home Assistant, and the one with no
     top-level key in ``configuration.yaml`` at all — so nothing that reads only
-    that file can find it. A package file's root is a mapping of DOMAINS, so the
-    domain's config sits one key down, which is exactly what ``key_path``
-    expresses.
+    that file can find it. ``packages:`` is a mapping of PACKAGE NAME to the
+    package's config (a mapping of domains), however it is written:
+
+    ================================  ===========================================
+    inline mapping                    ``configuration.yaml``, ``<name>: <domain>:``
+    ``<name>: !include f.yaml``       ``f.yaml``'s root is that package's config
+    ``packages: !include f.yaml``     ``f.yaml`` is the name-to-package mapping
+    ``!include_dir_merge_named d``    each member is a name-to-package mapping
+    ``!include_dir_named d``          each member IS one package (named by file)
+    ================================  ===========================================
+
+    Only the last one has domains at the top of the file. Reading every form as
+    if it were that one listed nothing from the other four (#194 review) — and
+    a create's duplicate check that read nothing let a second entry with an
+    existing id through.
     """
     ha_section = config.get("homeassistant")
     if not isinstance(ha_section, dict) or PACKAGES_KEY not in ha_section:
@@ -346,43 +377,92 @@ def _package_files(base: str | Path, config: dict[str, Any], domain: str) -> lis
 
     value = ha_section[PACKAGES_KEY]
     tag = _tag_of(value)
-    if tag is None or not tag.startswith("!include"):
-        # Packages written out inline sit under
-        # `homeassistant: packages: <name>: <domain>:`. Reading them is possible
-        # and writing them is not; deferred with the rest of the write question
-        # rather than half-modelled here.
+    where = f"{CONFIGURATION_FILE} wires packages ('homeassistant: {PACKAGES_KEY}:')"
+    if tag is None:
+        if not isinstance(value, dict):
+            return []
+        holder = _contained_path(base, CONFIGURATION_FILE)
+        return _packages_in(base, holder, ("homeassistant", PACKAGES_KEY), value, domain, strict=strict)
+
+    if tag not in ("!include", "!include_dir_named", "!include_dir_merge_named"):
+        if strict:
+            msg = (
+                f"{where} through '{tag} {getattr(value, 'value', '')}', which does not name packages by name; "
+                f"read the files directly (GET /v1/config/file)."
+            )
+            raise UnresolvedWiringError(msg)
         return []
 
-    if tag == "!include":
-        candidates = [_contained_path(base, str(value.value).strip())]
-    else:
-        candidates = _dir_members(base, str(value.value).strip())
-
+    root = _follow(base, where, tag, str(value.value).strip(), strict=strict)
+    if root is None:
+        return []
     found: list[DomainFile] = []
-    for path in candidates:
-        package = _read_mapping(path)
-        if package is None:
-            continue
-        found.extend(DomainFile(path, (key,)) for key in domain_keys(package, domain))
+    if tag == "!include_dir_named":
+        for path in _dir_members(base, root):
+            found.extend(DomainFile(path, (key,)) for key in domain_keys(_read_package(base, path), domain))
+        return found
+    for path in [root] if tag == "!include" else _dir_members(base, root):
+        found.extend(_packages_in(base, path, (), _read_package(base, path), domain, strict=strict))
     return found
 
 
-def _read_mapping(path: Path) -> dict[str, Any] | None:
-    """Parse a YAML file that should be a mapping, or None if it is not readable.
+def _packages_in(
+    base: str | Path, holder: Path, prefix: tuple[str, ...], packages: dict[str, Any], domain: str, *, strict: bool
+) -> list[DomainFile]:
+    """The ``domain`` keys of every package in a name-to-package mapping that sits in ``holder`` under ``prefix``."""
+    found: list[DomainFile] = []
+    for name, package in packages.items():
+        tag = _tag_of(package)
+        if tag is None:
+            if isinstance(package, dict):
+                found.extend(DomainFile(holder, (*prefix, str(name), key)) for key in domain_keys(package, domain))
+            continue
+        where = f"{_rel(base, holder)} wires package '{name}'"
+        if tag == "!include":
+            path = _follow(base, where, tag, str(package.value).strip(), strict=strict)
+            if path is not None:
+                found.extend(DomainFile(path, (key,)) for key in domain_keys(_read_package(base, path), domain))
+        elif strict:
+            msg = f"{where} through '{tag} {getattr(package, 'value', '')}', which this route does not resolve; " + (
+                "read the files directly (GET /v1/config/file)."
+            )
+            raise UnresolvedWiringError(msg)
+    return found
 
-    Unreadable is not an error here. This runs under GET routes over files the
-    caller did not name, and one malformed package must not turn a listing into
-    a 500 — the same argument :func:`_load_configuration` makes for
-    ``configuration.yaml`` itself.
+
+def _read_package(base: str | Path, path: Path) -> dict[str, Any]:
+    """A package file's mapping; a file that is not YAML is a 422 naming it (D-23).
+
+    It used to be swallowed as "unreadable, contributes nothing", which made a
+    broken package read as an EMPTY one: the listing answered 200 without its
+    entries, and a create's duplicate check passed for an id the package holds.
+    A missing file or a document that is not a mapping contributes nothing.
     """
     if not path.is_file():
+        return {}
+    data = parse_config(yaml, read_source(base, path), config_location(base, path))
+    return data if isinstance(data, dict) else {}
+
+
+def _read_configuration(base: str | Path) -> dict[str, Any] | None:
+    """``configuration.yaml`` as the read sees it: None when there is none.
+
+    No file is an unwired instance, and the conventional file answers. A file
+    that cannot be read as config is NOT: it used to fold into "unwired" too,
+    so a ``configuration.yaml`` with a duplicate top-level key (which Home
+    Assistant loads, last key winning, and ruamel refuses) had every read list
+    the leftover conventional file and every DELETE edit it. Now it is a 422
+    naming ``configuration.yaml`` (D-23, D-27), on every route that reads.
+    """
+    config_path = _contained_path(base, CONFIGURATION_FILE)
+    if not config_path.is_file():
         return None
-    try:
-        with open(path, encoding="utf-8") as handle:
-            data = yaml.load(handle)
-    except (YAMLError, OSError, UnicodeDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
+    data = parse_config(yaml, read_source(base, config_path), CONFIGURATION_FILE)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigShapeError(CONFIGURATION_FILE, "mapping")
+    return data
 
 
 def readable_domain_files(
@@ -412,16 +492,15 @@ def readable_domain_files(
     ``strict`` is the read the automation, script and template routes make
     (D-27): a domain key wired through an include this module does not resolve
     raises :class:`UnresolvedWiringError` instead of being skipped, and the
-    conventional file answers only for an unwired domain (no key at all) or an
-    unparseable ``configuration.yaml`` — a wired domain whose directories are
+    conventional file answers only for an unwired domain (no key at all, or no
+    ``configuration.yaml``) — a wired domain whose directories are
     empty reads as empty, never as a leftover ``scripts.yaml`` HA does not load.
     The lenient default is the helper routes' (D-27 records why they keep it):
     an unresolved include is skipped, and when nothing resolves the conventional
     file is the answer.
     """
-    try:
-        config = _load_configuration(base)
-    except NotWiredError:
+    config = _read_configuration(base)
+    if config is None:
         return [DomainFile(_contained_path(base, conventional_file))]
 
     keys = domain_keys(config, domain)
@@ -429,12 +508,18 @@ def readable_domain_files(
     for key in keys:
         value = config[key]
         tag = _tag_of(value)
-        if tag == "!include":
-            found.append(DomainFile(_contained_path(base, str(value.value).strip())))
-        elif tag in MERGE_DIR_TAGS:
-            found.extend(DomainFile(path, kind="member") for path in _dir_members(base, str(value.value).strip()))
-        elif tag == "!include_dir_list" and list_entries:
-            found.extend(DomainFile(path, kind="single") for path in _dir_members(base, str(value.value).strip()))
+        if tag is not None and (
+            tag == "!include" or tag in MERGE_DIR_TAGS or (tag == "!include_dir_list" and list_entries)
+        ):
+            where = f"{CONFIGURATION_FILE} wires {domain} ('{key}:')"
+            target = _follow(base, where, tag, str(value.value).strip(), strict=strict)
+            if target is None:
+                continue
+            if tag == "!include":
+                found.append(DomainFile(target))
+            else:
+                kind = "member" if tag in MERGE_DIR_TAGS else "single"
+                found.extend(DomainFile(path, kind=kind) for path in _dir_members(base, target))
         elif tag is None:
             found.append(DomainFile(_contained_path(base, CONFIGURATION_FILE), (key,)))
         elif strict:
@@ -446,7 +531,7 @@ def readable_domain_files(
             )
             raise UnresolvedWiringError(msg)
 
-    found.extend(_package_files(base, config, domain))
+    found.extend(_package_files(base, config, domain, strict=strict))
 
     if not found and (not strict or not keys):
         found.append(DomainFile(_contained_path(base, conventional_file)))

@@ -108,7 +108,9 @@ async def _resolve(base: str, reference: str) -> _Hit:
         matched.setdefault((hit.file.entry.path, hit.file.entry.key_path, hit.index), hit)
 
     for hit in hits:
-        if hit.item.get("id") == reference or hit.item.get("alias") == reference:
+        # `id: 1700000000000` unquoted parses as an int; HA's schema makes it the
+        # string "1700000000000", and so does every comparison here.
+        if ("id" in hit.item and hit.config_id == reference) or hit.item.get("alias") == reference:
             take(hit)
 
     if reference.startswith(f"{AUTOMATION_DOMAIN}."):
@@ -147,6 +149,22 @@ async def _resolve(base: str, reference: str) -> _Hit:
     return next(iter(matched.values()))
 
 
+def _refuse_taken_id(base: str, new_item: dict[str, Any], *, besides: _Hit | None) -> None:
+    """409 if ``new_item``'s id is held by an automation other than ``besides``, anywhere HA reads them (D-25).
+
+    The create's duplicate check, and the update's: a PUT that renamed an entry
+    onto an id another file holds left two automations HA cannot tell apart.
+    """
+    if "id" not in new_item:
+        return
+    wanted = str(new_item["id"])
+    for hit in _hits(_load_everywhere(base)):
+        if besides is not None and (hit.file.entry, hit.index) == (besides.file.entry, besides.index):
+            continue
+        if "id" in hit.item and hit.config_id == wanted:
+            raise web.HTTPConflict(text=f"Automation already exists: {wanted} (in {_rel(base, hit.file.entry.path)})")
+
+
 def _require_writable(base: str, hit: _Hit, reference: str) -> None:
     refuse_unwritable(hit.file.entry, base, f"Automation '{reference}'", AUTOMATION_DOMAIN, AUTOMATIONS_FILE)
 
@@ -177,7 +195,7 @@ async def get_automations(request: web.Request) -> web.Response:
         item = hit.item
         result.append(
             {
-                "id": item.get("id", ""),
+                "id": hit.config_id,
                 "alias": item.get("alias", ""),
                 "mode": item.get("mode", "single"),
                 "description": item.get("description", ""),
@@ -223,6 +241,7 @@ async def put_automation(request: web.Request) -> web.Response:
 
     hit = await _resolve(base, automation_id)
     _require_writable(base, hit, automation_id)
+    _refuse_taken_id(base, new_item, besides=hit)
 
     if dry_run:
         import difflib
@@ -272,20 +291,16 @@ async def post_automation(request: web.Request) -> web.Response:
     # A duplicate anywhere Home Assistant reads automations from is a conflict,
     # not a second entry (D-25): the create's target is one file, its question
     # "does this id exist?" is a read.
-    for hit in _hits(_load_everywhere(base)):
-        if hit.item.get("id") == new_item["id"]:
-            raise web.HTTPConflict(
-                text=f"Automation already exists: {new_item['id']} (in {_rel(base, hit.file.entry.path)})"
-            )
+    _refuse_taken_id(base, new_item, besides=None)
 
     data.append(new_item)
     surgical = save_entry(base, target, data, source, Edit("append"), yaml)
     reload = await core_api.reload_domain("automation")
-    entity_id = await _poll_automation_entity_id(new_item["id"]) if reload.ok else None
+    entity_id = await _poll_automation_entity_id(str(new_item["id"])) if reload.ok else None
     return web.json_response(
         {
             "status": "created",
-            "id": new_item["id"],
+            "id": str(new_item["id"]),
             "entity_id": entity_id,
             **write_fields(surgical),
             **core_api.reload_fields(reload),

@@ -671,8 +671,15 @@ mapping-shaped domain, take an entry's identity from the file rather than from
 the document. For automations and templates a `!include_dir_list` member carries
 its own `id:` / `unique_id:` and is resolved as a one-entry file. A read of a
 domain wired through an unresolved tag answers 409 naming the key and the
-reason; the conventional file answers only for an unwired domain. The helper
-routes keep the older lenient fallback for now — recorded as the sweep's one
+reason; the conventional file answers only for an unwired domain. An include
+the path guard will not follow (outside the config directory, `secrets.yaml`)
+is refused the same way, naming the include, never skipped and never a 500.
+Unreadable is not unwired either: a `configuration.yaml` or package file that
+cannot be read as config is a 422 naming it (D-23), where it used to read as
+"nothing here" and let the conventional file answer — and a create's duplicate
+check pass. Packages are a mapping of package NAME to config in every form but
+`!include_dir_named`, and are read in each of them. The helper routes keep the
+older lenient fallback for unresolved includes — recorded as the sweep's one
 exemption, with its reason (D-27).
 
 The same reference reaches the same entry through every verb (D-26). The
@@ -685,10 +692,11 @@ once, one match acts, two or more are refused with 409 listing the candidates.
 
 - Enforced by: `tests/test_c15_reads.py` (the sweep: every `ENDPOINT_META` route
   of the automation, script, template and helper families × include, inline
-  with a leftover conventional file, merge directory, package, `!include_dir_list`
-  and `!include_dir_named` — listed, readable, written or refused with the file
-  named and the file byte-identical; and the canary that classifies every typed
-  route), `tests/test_helpers_wiring.py` (all four helper wirings listed and
+  with a leftover conventional file, merge directory, each of the five package
+  forms, `!include_dir_list` and `!include_dir_named` — listed, readable, written
+  or refused with the file named and the file byte-identical; the canary that
+  classifies every typed route; unfollowable includes refused, broken package
+  and configuration files a 422, a create of an id any package holds a 409), `tests/test_helpers_wiring.py` (all four helper wirings listed and
   readable, once per wiring; the update refused and naming the file for the
   two that keep entries under a key; a merge-dir member still writable; the
   unresolved tags carrying a stated reason; a domain wired twice not counted
@@ -700,8 +708,10 @@ once, one match acts, two or more are refused with 409 listing the candidates.
   `tests/integration/test_c15_wirings.py` (Home Assistant asked what it loads
   from a merge directory, a `!include_dir_list` directory, an inline `script:`
   beside a leftover `scripts.yaml` and a split template directory, and the
-  routes answering exactly that) and
-  `tests/integration/test_helper_inline_delete.py` (the helper delete against HA)
+  routes answering exactly that), `tests/integration/test_c15_config_oracles.py`
+  (HA asked what it loads from each package form and from a duplicate top-level
+  key) and `tests/integration/test_helper_inline_delete.py` (the helper delete
+  against HA)
 
 ## C-16 — The tunnel carries HA, from the tunnel address, and nothing else
 

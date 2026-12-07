@@ -402,8 +402,12 @@ async def post_helper(request: web.Request) -> web.Response:
     helper_body = new_data[helper_id]
 
     data, source = _load_helpers_from(base, target)
-    if helper_id in data:
-        raise web.HTTPConflict(text=f"Helper already exists: {helper_id}")
+    # A duplicate anywhere HA reads this domain from is a conflict, not a second
+    # definition (D-25): the create writes one file, its "does this exist?" is a read.
+    owner = _helper_owner(base, domain, str(helper_id))
+    if helper_id in data or owner is not None:
+        where = f" (in {owner[1].path.name})" if owner is not None else ""
+        raise web.HTTPConflict(text=f"Helper already exists: {helper_id}{where}")
 
     data[helper_id] = helper_body
     surgical = save_entry(base, target, data, source, Edit("append", helper_id), yaml)

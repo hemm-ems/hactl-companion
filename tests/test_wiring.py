@@ -14,6 +14,7 @@ from companion.wiring import (
     readable_domain_files,
     wired_target,
 )
+from companion.yaml_resolver import ConfigYamlError
 
 
 def _cfg(tmp_path: Path, text: str) -> Path:
@@ -150,23 +151,43 @@ def test_missing_configuration_is_refused(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "config_text",
     [
-        "template: [unclosed\n",
         "automation: !include automations.yaml\n",
         "",
     ],
-    ids=["unparseable", "domain-absent", "empty"],
+    ids=["domain-absent", "empty"],
 )
 def test_read_paths_fall_back_instead_of_failing(tmp_path: Path, config_text: str) -> None:
     """Read/update/delete must keep working on a config the create path refuses.
 
     Refusing them would strand a user who needs to inspect or clean up a file HA
     ignores — and the fallback has to be the conventional name, which is the
-    file such an entry is actually in. Only for a domain with no key at all
-    (or an unreadable configuration.yaml), even under the strict read (D-27).
+    file such an entry is actually in. Only for a domain with no key at all,
+    even under the strict read (D-27). An unreadable configuration.yaml is not
+    "no key": see the next test.
     """
     _cfg(tmp_path, config_text)
     files = readable_domain_files(tmp_path, "template", "template.yaml", strict=True, list_entries=True)
     assert [entry.path for entry in files] == [(tmp_path / "template.yaml").resolve()]
+
+
+@pytest.mark.parametrize("strict", [True, False], ids=["strict", "lenient"])
+@pytest.mark.parametrize(
+    "config_text",
+    ["template: [unclosed\n", "template: !include a.yaml\ntemplate: !include a.yaml\n"],
+    ids=["unparseable", "duplicate-key"],
+)
+def test_an_unreadable_configuration_is_a_config_error_not_unwired(
+    tmp_path: Path, config_text: str, strict: bool
+) -> None:
+    """#194 review: folding "unreadable" into "unwired" made the conventional file answer — and DELETE edit it.
+
+    Nothing proves Home Assistant reads that file; it is a 422 naming
+    configuration.yaml (D-23, D-27), raised for the middleware to answer.
+    """
+    _cfg(tmp_path, config_text)
+    (tmp_path / "template.yaml").write_text("[]\n", encoding="utf-8")
+    with pytest.raises(ConfigYamlError, match=r"configuration\.yaml"):
+        readable_domain_files(tmp_path, "template", "template.yaml", strict=strict, list_entries=True)
 
 
 def test_a_strict_read_refuses_an_include_it_does_not_resolve(tmp_path: Path) -> None:
@@ -208,21 +229,22 @@ def test_a_wired_domain_with_empty_directories_reads_as_empty(tmp_path: Path) ->
     assert readable_domain_files(tmp_path, "automation", "automations.yaml", strict=True, list_entries=True) == []
 
 
-async def test_broken_configuration_does_not_break_reading_scripts(
+async def test_broken_configuration_is_a_422_on_reading_scripts(
     client: TestClient, auth_headers: dict[str, str], config_dir: Path
 ) -> None:
-    """Regression: routing reads through the guard must not add a new failure mode.
+    """Regression: routing reads through the guard must not add a 500.
 
     Before the guard, `GET /v1/config/scripts` never opened configuration.yaml.
     Routing it through wiring resolution made a malformed configuration.yaml
     raise ruamel's ParserError out of the handler — a 500 on a read that used to
-    work.
+    work. It then fell back to scripts.yaml, a file nothing proved HA reads
+    (#194 review); now it is a 422 naming the file, which hactl does not retry.
     """
     (config_dir / "configuration.yaml").write_text("script: [unclosed\n", encoding="utf-8")
 
     resp = await client.get("/v1/config/scripts", headers=auth_headers)
-    assert resp.status == 200, f"answered {resp.status}: {await resp.text()}"
-    assert (await resp.json())["scripts"], "fell back to the wrong file — scripts.yaml has entries"
+    assert resp.status == 422, f"answered {resp.status}: {await resp.text()}"
+    assert "configuration.yaml" in (await resp.json())["error"]["message"]
 
 
 async def test_create_refusal_reaches_the_caller_as_a_json_envelope(
