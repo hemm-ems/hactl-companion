@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
 
 from aiohttp import web
 
 from companion import ha_forward, wg_monitor, wg_supervisor
+from companion.routes import RouteDef
 from companion.wg import (
     _conf_from_json,
     _is_interface_up,
@@ -28,13 +28,6 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Route handlers
 # ---------------------------------------------------------------------------
-
-
-@dataclass
-class RouteDef:
-    method: str
-    path: str
-    handler: object
 
 
 async def post_config(request: web.Request) -> web.Response:

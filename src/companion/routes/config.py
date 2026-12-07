@@ -8,7 +8,6 @@ import errno
 import logging
 import os
 import re
-from dataclasses import dataclass
 from pathlib import Path
 
 from aiohttp import web
@@ -19,6 +18,7 @@ from companion.config_errors import config_location, parse_config
 from companion.loadgraph import GraphUnreadableError, load_graph
 from companion.params import parse_bool_param
 from companion.pathguard import confine, confine_leaf, is_denied, is_denied_path
+from companion.routes import RouteDef
 from companion.yaml_resolver import CircularIncludeError, ConfigYamlError, YamlResolver, round_trip_yaml
 
 # The C-6 guard lives in companion.guarded since DELETE /v1/config/helper shares it (D-14); these names stay.
@@ -32,13 +32,6 @@ logger = logging.getLogger(__name__)
 
 yaml = round_trip_yaml()
 yaml.preserve_quotes = True
-
-
-@dataclass
-class RouteDef:
-    method: str
-    path: str
-    handler: object
 
 
 def _resolve_config_path(base: str, relative: str) -> Path:

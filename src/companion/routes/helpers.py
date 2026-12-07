@@ -9,7 +9,6 @@ input_datetime, counter, timer, schedule) via their per-domain YAML files, and
 from __future__ import annotations
 
 import asyncio
-import os
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
@@ -18,36 +17,22 @@ from typing import Any
 from aiohttp import web
 from ruamel.yaml import YAML
 
-from companion import core_api, registry
-from companion.config_errors import ConfigShapeError, config_location, parse_config
+from companion import blockrm, core_api, guarded, registry
+from companion.domains import HELPER_DOMAINS, READABLE_HELPER_DOMAINS, helper_file
+from companion.entrystore import EntryStore, rel
+from companion.loadgraph import GraphUnreadableError
 from companion.params import parse_bool_param
-from companion.surgical import Edit, read_source, save_entry, write_fields
-from companion.wiring import DomainFile, readable_domain_files, require_wired_target
+from companion.routes import RouteDef
+from companion.surgical import Edit, write_fields
+from companion.wiring import DomainFile, require_wired_target
 
 yaml = YAML()
 yaml.preserve_quotes = True
 
-ALLOWED_DOMAINS: set[str] = {
-    "input_boolean",
-    "input_number",
-    "input_select",
-    "input_text",
-    "input_datetime",
-    "counter",
-    "timer",
-    "schedule",
-}
-
-#: Helper domains that exist only as UI/storage collections — `input_button` has
-#: no YAML schema at all, so it can never appear in `ALLOWED_DOMAINS` (which is
-#: the *writable* set) and would otherwise be unreadable here while `helper ls`
-#: lists it from the live states.
-STORAGE_ONLY_DOMAINS: set[str] = {"input_button"}
-
-#: Every domain whose definitions this service can *read*. Wider than
-#: `ALLOWED_DOMAINS` on purpose: read and write have different reach, and the
-#: read surface must cover everything the listing shows.
-STORAGE_DOMAINS: set[str] = ALLOWED_DOMAINS | STORAGE_ONLY_DOMAINS
+#: The writable and readable helper domains live in :mod:`companion.domains` (D-29);
+#: these names are this module's, kept for its callers.
+ALLOWED_DOMAINS = HELPER_DOMAINS
+STORAGE_DOMAINS = READABLE_HELPER_DOMAINS
 
 #: Where HA keeps a collection's items on disk. Verified against a live 2026.7
 #: instance for all nine helper domains: `.storage/<domain>` holds
@@ -64,13 +49,6 @@ STORAGE_CONTENT_HEADER = (
     "# source: storage — created in the Home Assistant UI, not in a YAML file.\n"
     "# Not editable as a file: change it in the UI; hactl helper delete removes it through Home Assistant.\n"
 )
-
-
-@dataclass
-class RouteDef:
-    method: str
-    path: str
-    handler: object
 
 
 @dataclass(frozen=True)
@@ -95,51 +73,12 @@ class StorageHelper:
         return stream.getvalue()
 
 
-def yaml_file_for_domain(domain: str) -> str:
-    """Return the YAML config file name for a helper domain."""
-    return f"{domain}.yaml"
+yaml_file_for_domain = helper_file
 
 
-def _load_helpers_from(base: str, target: Path, key_path: tuple[str, ...] = ()) -> tuple[dict[str, Any], str]:
-    """Load a helper YAML file's dict content from an explicit path.
-
-    Returns ``(data, source_text)``; an absent file is an empty mapping and empty
-    text. The source travels with the parsed data so a write can rewrite only the
-    entry it was asked to change (see :mod:`companion.surgical`).
-
-    ``key_path`` names where inside the document the helper mapping sits — empty
-    for a file whose root is the domain's config, one key deep for an inline
-    domain or a package.
-    """
-    if not target.is_file():
-        return {}, ""
-    source = read_source(base, target)
-    location = config_location(base, target)
-    data = parse_config(yaml, source, location)  # a YAML error is a 422 naming the file (D-23)
-    if data is None:
-        data = {}
-    if key_path:
-        return _in_file(data if isinstance(data, dict) else None, key_path), source
-    if not isinstance(data, dict):
-        raise ConfigShapeError(location, "mapping")
-    return data, source
-
-
-def _in_file(data: dict[str, Any] | None, key_path: tuple[str, ...]) -> dict[str, Any]:
-    """Descend ``key_path`` into a parsed document, or return an empty mapping.
-
-    An inline domain and a package put the helper mapping one key down; an
-    include target has it at the root. Anything that is not a mapping where a
-    mapping was expected reads as absent rather than raising: this runs over
-    files the caller did not name, and one odd document must not turn a listing
-    into a 500.
-    """
-    node: Any = data
-    for key in key_path:
-        if not isinstance(node, dict):
-            return {}
-        node = node.get(key)
-    return node if isinstance(node, dict) else {}
+def _store(domain: str) -> EntryStore:
+    """The entry store of one helper domain: the lenient read (D-27), a create target that may not exist yet."""
+    return EntryStore(domain, helper_file(domain), dict, yaml, lenient=True)
 
 
 def _load_helpers_everywhere(base: str, domain: str) -> list[tuple[dict[str, Any], DomainFile, str]]:
@@ -150,11 +89,7 @@ def _load_helpers_everywhere(base: str, domain: str) -> list[tuple[dict[str, Any
     the reference instance configures three of them — listed as empty and every
     lookup in it 404'd. Three of the four wirings HA supports were invisible.
     """
-    loaded: list[tuple[dict[str, Any], DomainFile, str]] = []
-    for entry in readable_domain_files(base, domain, yaml_file_for_domain(domain)):
-        data, source = _load_helpers_from(base, entry.path, key_path=entry.key_path)
-        loaded.append((data, entry, source))
-    return loaded
+    return [(file.entries, file.entry, file.source) for file in _store(domain).load(base)]
 
 
 def _helper_owner(base: str, domain: str, helper_id: str) -> tuple[dict[str, Any], DomainFile, str] | None:
@@ -211,11 +146,6 @@ def _yaml_helpers(base: str, helper_id: str, domain: str | None) -> list[YamlHel
             data, entry, source = owner
             found[candidate] = YamlHelper(candidate, key, data, entry, source)
     return [found[candidate] for candidate in sorted(found)]
-
-
-def _rel(base: str, path: Path) -> str:
-    """``path`` relative to the config directory, as every answer names a file."""
-    return os.path.relpath(path.resolve(), Path(base).resolve())
 
 
 def _validate_domain(domain: str) -> None:
@@ -352,7 +282,7 @@ async def get_helper(request: web.Request) -> web.Response:
             {
                 "id": hit.key,
                 "domain": hit.domain,
-                "path": _rel(base, hit.entry.path),
+                "path": rel(base, hit.entry.path),
                 "entity_id": entity_ids.get((hit.domain, hit.key), f"{hit.domain}.{hit.key}"),
                 "content": stream.getvalue(),
                 "source": "yaml",
@@ -401,7 +331,7 @@ async def post_helper(request: web.Request) -> web.Response:
     helper_id = next(iter(new_data))
     helper_body = new_data[helper_id]
 
-    data, source = _load_helpers_from(base, target)
+    data, _target, source = _store(domain).create_target(base, target)
     # A duplicate anywhere HA reads this domain from is a conflict, not a second
     # definition (D-25): the create writes one file, its "does this exist?" is a read.
     owner = _helper_owner(base, domain, str(helper_id))
@@ -410,8 +340,8 @@ async def post_helper(request: web.Request) -> web.Response:
         raise web.HTTPConflict(text=f"Helper already exists: {helper_id}{where}")
 
     data[helper_id] = helper_body
-    surgical = save_entry(base, target, data, source, Edit("append", helper_id), yaml)
-    reload = await core_api.reload_domain(domain)
+    surgical = _store(domain).save(base, target, data, source, Edit("append", helper_id))
+    reload = await _store(domain).reload()
     entity_id = f"{domain}.{helper_id}"
     entity_created = await core_api.poll_for_entity(entity_id) if reload.ok else False
     return web.json_response(
@@ -529,8 +459,9 @@ async def put_helper(request: web.Request) -> web.Response:
     hit = _locate_helper(base, helper_id, domain_param)
     _require_writable(hit.entry, hit.key, hit.domain)
     hit.data[hit.key] = new_body
-    surgical = save_entry(base, hit.entry.path, hit.data, hit.source, Edit("replace", hit.key), yaml)
-    reload = await core_api.reload_domain(hit.domain)
+    store = _store(hit.domain)
+    surgical = store.save(base, hit.entry.path, hit.data, hit.source, Edit("replace", hit.key))
+    reload = await store.reload()
     return web.json_response({"status": "applied", **write_fields(surgical), **core_api.reload_fields(reload)})
 
 
@@ -559,21 +490,18 @@ async def delete_helper(request: web.Request) -> web.Response:
     preview = _preview_param(request)
 
     hit = _locate_helper(base, helper_id, domain_param)
-    answer: dict[str, Any] = {"id": hit.key, "domain": hit.domain, "path": _rel(base, hit.entry.path)}
+    answer: dict[str, Any] = {"id": hit.key, "domain": hit.domain, "path": rel(base, hit.entry.path)}
 
     if hit.entry.writable:
         if preview:
             return web.json_response({"status": "preview", **answer})
         del hit.data[hit.key]
-        surgical = save_entry(base, hit.entry.path, hit.data, hit.source, Edit("delete", hit.key), yaml)
-        reload = await core_api.reload_domain(hit.domain)
+        store = _store(hit.domain)
+        surgical = store.save(base, hit.entry.path, hit.data, hit.source, Edit("delete", hit.key))
+        reload = await store.reload()
         return web.json_response(
             {"status": "deleted", **answer, **write_fields(surgical), **core_api.reload_fields(reload)}
         )
-
-    # Imported here: blockrm names the helper domains as typed config, so it imports this module.
-    from companion import blockrm, guarded
-    from companion.loadgraph import GraphUnreadableError
 
     root = Path(base).resolve()
     try:
@@ -589,7 +517,7 @@ async def delete_helper(request: web.Request) -> web.Response:
         return web.json_response({"status": "preview", **answer})
 
     validated, backup = await guarded.apply_block(plan, base)
-    reload = await core_api.reload_domain(hit.domain)
+    reload = await _store(hit.domain).reload()
     return web.json_response(
         {"status": "deleted", **answer, "validated": validated, "backup": backup, **core_api.reload_fields(reload)}
     )

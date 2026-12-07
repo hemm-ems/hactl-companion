@@ -25,35 +25,19 @@ default to get wrong, and it generalises — the same probe serves the
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 
 from aiohttp import web
 
-from companion.routes.automations import AUTOMATION_DOMAIN, AUTOMATIONS_FILE
-from companion.routes.helpers import ALLOWED_DOMAINS, yaml_file_for_domain
-from companion.routes.scripts import SCRIPT_DOMAIN, SCRIPTS_FILE
-from companion.routes.templates import TEMPLATE_DOMAIN, TEMPLATE_FILE
+from companion.domains import CONVENTIONAL_FILES
+from companion.routes import RouteDef
 from companion.wiring import NotWiredError, wired_target
 
-
-@dataclass
-class RouteDef:
-    method: str
-    path: str
-    handler: object
-
-
 #: Domain -> the file a create writes to when ``configuration.yaml`` names no
-#: other. Derived from the create routes' own constants rather than restated,
-#: so a route that changes its conventional file cannot leave this probe
-#: predicting the old one.
-CONVENTIONAL_FILES: dict[str, str] = {
-    AUTOMATION_DOMAIN: AUTOMATIONS_FILE,
-    SCRIPT_DOMAIN: SCRIPTS_FILE,
-    TEMPLATE_DOMAIN: TEMPLATE_FILE,
-    **{domain: yaml_file_for_domain(domain) for domain in ALLOWED_DOMAINS},
-}
+#: other: :data:`companion.domains.CONVENTIONAL_FILES`, the table the create
+#: routes take their own conventional files from, so a route that changes its
+#: file cannot leave this probe predicting the old one.
+__all__ = ["CONVENTIONAL_FILES", "routes"]
 
 
 def _relative(target: Path, base: str) -> str:

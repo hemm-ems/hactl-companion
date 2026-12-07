@@ -1,0 +1,11 @@
+# Changes `oasdiff breaking` reports against the last release that are not breaking, each with its reason.
+# Read by the CI job `compat-spec` (--err-ignore). Only these may be listed (D-30).
+#
+# D-30 (2026-12-07): `domain` became an enum on the five routes below. Each route already answered 400 for
+# any value outside the list (tests/test_openapi.py::test_a_domain_outside_the_enum_is_refused); the
+# spec now says what the route always did.
+DELETE /v1/config/helper the `query` request parameter `domain` was restricted to a list of enum values
+POST /v1/config/helper the `query` request parameter `domain` was restricted to a list of enum values
+PUT /v1/config/helper the `query` request parameter `domain` was restricted to a list of enum values
+GET /v1/config/helpers the `query` request parameter `domain` was restricted to a list of enum values
+POST /v1/config/template the `query` request parameter `domain` was restricted to a list of enum values

@@ -5,7 +5,24 @@ from __future__ import annotations
 from typing import Any
 
 from companion import __version__
+from companion.domains import HELPER_DOMAINS, READABLE_HELPER_DOMAINS, TEMPLATE_ENTITY_DOMAINS
 from companion.refsources import GREP_ENTRY_DOMAINS
+
+
+def _helper_domain_schema() -> dict[str, object]:
+    """``?domain=`` of the helper routes: the writable YAML set. Each route answered 400 for any other (D-30)."""
+    return {"type": "string", "enum": sorted(HELPER_DOMAINS)}
+
+
+def _helper_answer_domain_schema() -> dict[str, object]:
+    """The ``domain`` a helper answer carries: the readable set (``input_button`` has no YAML form, but is read)."""
+    return {"type": "string", "enum": sorted(READABLE_HELPER_DOMAINS)}
+
+
+def _template_entity_domain_schema() -> dict[str, object]:
+    """The template entity domains a bare template item may be created in (D-30)."""
+    return {"type": "string", "enum": sorted(TEMPLATE_ENTITY_DOMAINS)}
+
 
 # Response schemas for each endpoint group
 _HEALTH_SCHEMA = {"type": "object", "properties": {"status": {"type": "string"}, "version": {"type": "string"}}}
@@ -1308,7 +1325,7 @@ _HELPER_LIST_SCHEMA = {
                 "properties": {
                     "id": {"type": "string"},
                     "name": {"type": "string"},
-                    "domain": {"type": "string"},
+                    "domain": _helper_answer_domain_schema(),
                     "icon": {"type": "string"},
                 },
             },
@@ -1325,7 +1342,7 @@ _HELPER_SCHEMA = {
                 "it was asked for by entity_id), the live entity_id when `source` is `storage`."
             ),
         },
-        "domain": {"type": "string"},
+        "domain": _helper_answer_domain_schema(),
         "path": {
             "type": "string",
             "description": (
@@ -1431,7 +1448,7 @@ _HELPER_DELETE_SCHEMA = {
     "properties": {
         "status": {"type": "string"},
         "id": {"type": "string", "description": "The helper's YAML key, however it was addressed."},
-        "domain": {"type": "string"},
+        "domain": _helper_answer_domain_schema(),
         "path": {"type": "string", "description": "The config-relative file the helper is (or was) defined in."},
         "lines": {
             "type": "array",
@@ -1947,7 +1964,7 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
                     "domain for a bare entity item (any template entity domain; "
                     "default sensor); ignored for a full block"
                 ),
-                "schema": {"type": "string", "default": "sensor"},
+                "schema": {**_template_entity_domain_schema(), "default": "sensor"},
             },
         ],
         "requestBody": {
@@ -2079,7 +2096,7 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
         "summary": "List all helpers",
         "tags": ["helpers"],
         "parameters": [
-            {"name": "domain", "in": "query", "required": False, "schema": {"type": "string"}},
+            {"name": "domain", "in": "query", "required": False, "schema": _helper_domain_schema()},
         ],
         "description": (
             "Reads every file Home Assistant reads for the domain, in its order: the `!include` target, the "
@@ -2116,7 +2133,7 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
         ),
         "tags": ["helpers"],
         "parameters": [
-            {"name": "domain", "in": "query", "required": True, "schema": {"type": "string"}},
+            {"name": "domain", "in": "query", "required": True, "schema": _helper_domain_schema()},
         ],
         "requestBody": {
             "content": {"application/json": {"schema": {"type": "object"}}},
@@ -2137,7 +2154,7 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
         "tags": ["helpers"],
         "parameters": [
             {"name": "id", "in": "query", "required": True, "schema": {"type": "string"}},
-            {"name": "domain", "in": "query", "required": False, "schema": {"type": "string"}},
+            {"name": "domain", "in": "query", "required": False, "schema": _helper_domain_schema()},
         ],
         "requestBody": {
             "content": {"application/json": {"schema": {"type": "object"}}},
@@ -2159,7 +2176,7 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
                     "The helper's key, `<domain>.<key>`, or the entity_id the entity registry holds for it."
                 ),
             },
-            {"name": "domain", "in": "query", "required": False, "schema": {"type": "string"}},
+            {"name": "domain", "in": "query", "required": False, "schema": _helper_domain_schema()},
             {
                 "name": "preview",
                 "in": "query",
@@ -2353,6 +2370,45 @@ def write_spec(output_path: str = "openapi/companion-v1.yaml") -> None:
     y.default_flow_style = False
     with open(out, "w", encoding="utf-8") as f:
         y.dump(spec, f)
+
+
+#: The README's API table sits between these two lines; ``make readme`` rewrites what is between them (D-30).
+README_TABLE_START = "<!-- api-table:start (generated from ENDPOINT_META by `make readme`; do not edit) -->"
+README_TABLE_END = "<!-- api-table:end -->"
+
+
+def api_table_markdown() -> str:
+    """The README's API table: every route in ``ENDPOINT_META``, its summary, and whether it writes config files.
+
+    "Writes files" is the write lock's own answer (``writelock.writes_files``,
+    C-22), so the table cannot call a route read-only that the lock treats as a
+    write.
+    """
+    from companion.writelock import writes_files
+
+    lines = ["| Method | Endpoint | Summary | Writes files |", "|--------|----------|---------|--------------|"]
+    for (method, path), meta in ENDPOINT_META.items():
+        summary = str(meta.get("summary", "")).replace("|", "\\|")
+        writes = "yes" if writes_files(method, path) else ""
+        lines.append(f"| {method} | `{path}` | {summary} | {writes} |")
+    return "\n".join(lines) + "\n"
+
+
+def readme_with_table(readme: str) -> str:
+    """``readme`` with the text between the table markers replaced by :func:`api_table_markdown`."""
+    start = readme.index(README_TABLE_START) + len(README_TABLE_START)
+    end = readme.index(README_TABLE_END, start)
+    return readme[:start] + "\n\n" + api_table_markdown() + "\n" + readme[end:]
+
+
+def write_readme(path: str = "README.md") -> None:
+    """Regenerate the README's API table in place (``make readme``)."""
+    from pathlib import Path
+
+    from companion.atomicio import atomic_write
+
+    target = Path(path)
+    atomic_write(target, readme_with_table(target.read_text(encoding="utf-8")))
 
 
 if __name__ == "__main__":

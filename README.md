@@ -46,37 +46,61 @@ HA OS / Supervised
 
 ## API
 
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| GET | `/v1/health` | Liveness check |
-| GET | `/v1/config/files` | List YAML config files |
-| GET | `/v1/config/file?path=...` | Read a config file |
-| GET | `/v1/config/block?path=...&id=...` | Read a specific block |
-| GET | `/v1/config/wiring?domain=...` | Would a create for this domain reach a file HA reads? |
-| PUT | `/v1/config/file?path=...&dry_run=true` | Diff preview |
-| PUT | `/v1/config/file?path=...&dry_run=false` | Write with backup + validation |
-| GET | `/v1/config/helpers?domain=...` | List helpers (optional domain filter) |
-| GET | `/v1/config/helper?id=...` | Get a single helper definition (YAML or UI/storage-backed) |
-| POST | `/v1/config/helper` | Create a helper (JSON: domain, id, content) |
-| PUT | `/v1/config/helper` | Update a helper (JSON: domain, id, content) |
-| DELETE | `/v1/config/helper?domain=...&id=...` | Delete a helper |
-| GET | `/v1/config/templates` | List template sensor definitions |
-| GET | `/v1/config/template?id=...` | Get a template definition |
-| PUT | `/v1/config/template?id=...&dry_run=true` | Update a template (dry-run or apply) |
-| POST | `/v1/config/template` | Create a template sensor |
-| DELETE | `/v1/config/template?id=...` | Delete a template |
-| GET | `/v1/config/scripts` | List script definitions |
-| GET | `/v1/config/script?id=...` | Get a script definition |
-| PUT | `/v1/config/script?id=...&dry_run=true` | Update a script |
-| POST | `/v1/config/script` | Create a script |
-| DELETE | `/v1/config/script?id=...` | Delete a script |
-| GET | `/v1/config/automations` | List automation definitions |
-| GET | `/v1/config/automation?id=...` | Get an automation definition |
-| PUT | `/v1/config/automation?id=...&dry_run=true` | Update an automation |
-| POST | `/v1/config/automation` | Create an automation |
-| DELETE | `/v1/config/automation?id=...` | Delete an automation |
-| POST | `/v1/ha/reload/{domain}` | Reload an HA integration domain |
-| POST | `/v1/ha/check-config` | Validate HA configuration |
+Every route, as the OpenAPI spec ([`openapi/companion-v1.yaml`](openapi/companion-v1.yaml)) describes
+it; the spec carries the parameters, the answers and the refusals. "Writes files" marks the routes
+that hold the write lock (INVARIANTS.md C-22).
+
+<!-- api-table:start (generated from ENDPOINT_META by `make readme`; do not edit) -->
+
+| Method | Endpoint | Summary | Writes files |
+|--------|----------|---------|--------------|
+| GET | `/v1/health` | Liveness check |  |
+| GET | `/v1/status` | Companion capability report |  |
+| GET | `/v1/config/files` | List YAML config files |  |
+| GET | `/v1/config/file` | Read a config file (with optional !include resolution) |  |
+| GET | `/v1/config/block` | Read a specific block from a config file |  |
+| PUT | `/v1/config/file` | Write a config file (dry-run or apply) | yes |
+| DELETE | `/v1/config/file` | Move a file or directory into the trash (dry-run or apply) | yes |
+| GET | `/v1/config/tree` | Describe a file or directory subtree: entry count, bytes, the first 20 paths |  |
+| GET | `/v1/config/trash` | List the trash: what removals moved, newest first |  |
+| POST | `/v1/config/trash/restore` | Move a trash batch back to its original path (dry-run or apply) | yes |
+| POST | `/v1/config/trash/empty` | Delete trash batches and records older than a threshold (dry-run or apply) | yes |
+| DELETE | `/v1/config/block` | Remove one YAML key or list item from a file (dry-run or apply) | yes |
+| GET | `/v1/related/entity` | Find entities related to an entity from HA config and storage metadata |  |
+| GET | `/v1/ref/scan` | Find every literal reference to a value across the config file graph |  |
+| GET | `/v1/ref/grep` | Search every config file for a substring or pattern (read-only) |  |
+| GET | `/v1/ref/entities` | Enumerate every entity_id-shaped reference across config files |  |
+| POST | `/v1/ref/replace` | Rewrite a literal reference across config files (dry-run or apply) | yes |
+| GET | `/v1/config/templates` | List all template sensor definitions |  |
+| GET | `/v1/config/template` | Get single template definition |  |
+| PUT | `/v1/config/template` | Update template definition | yes |
+| POST | `/v1/config/template` | Create a new template entry | yes |
+| DELETE | `/v1/config/template` | Delete template sensor | yes |
+| GET | `/v1/config/scripts` | List all script definitions |  |
+| GET | `/v1/config/script` | Get single script definition |  |
+| PUT | `/v1/config/script` | Update script definition | yes |
+| POST | `/v1/config/script` | Create new script | yes |
+| DELETE | `/v1/config/script` | Delete script | yes |
+| GET | `/v1/config/automations` | List all automation definitions |  |
+| GET | `/v1/config/automation` | Get single automation definition |  |
+| PUT | `/v1/config/automation` | Update automation definition | yes |
+| POST | `/v1/config/automation` | Create new automation | yes |
+| DELETE | `/v1/config/automation` | Delete automation | yes |
+| GET | `/v1/config/helpers` | List all helpers |  |
+| GET | `/v1/config/helper` | Get single helper definition |  |
+| POST | `/v1/config/helper` | Create new helper | yes |
+| PUT | `/v1/config/helper` | Update helper definition | yes |
+| DELETE | `/v1/config/helper` | Delete helper (dry-run or apply) | yes |
+| GET | `/v1/config/wiring` | Would a create for this domain reach a file Home Assistant reads? |  |
+| POST | `/v1/ha/reload/{domain}` | Reload an HA integration domain |  |
+| POST | `/v1/ha/check-config` | Validate HA configuration via the core API |  |
+| POST | `/v1/wireguard/config` | Push WireGuard tunnel configuration |  |
+| POST | `/v1/wireguard/start` | Start a WireGuard tunnel |  |
+| POST | `/v1/wireguard/stop` | Stop a WireGuard tunnel |  |
+| GET | `/v1/wireguard/status` | Get WireGuard tunnel status |  |
+| GET | `/v1/logs` | Query recent companion log records from the in-memory ring buffer |  |
+
+<!-- api-table:end -->
 
 ## Security
 

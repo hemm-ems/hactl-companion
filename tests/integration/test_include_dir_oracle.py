@@ -47,6 +47,9 @@ AUTO_PROBES: dict[str, tuple[str, str]] = {
         "id: hactl_incdir_mapping\nalias: hactl_incdir_mapping\ntrigger: []\naction: []\n",
         "hactl_incdir_mapping",
     ),
+    # A `secrets.yaml` inside the directory: one walk (D-28) leaves it out of the
+    # graph because Home Assistant does, and this is where HA says whether it does.
+    "sub/secrets.yaml": (_automation("hactl_incdir_secrets"), "hactl_incdir_secrets"),
 }
 
 # merge_named: the same script key in two files, one of them nested. HA's merge
@@ -182,4 +185,86 @@ class TestIncludeDirMatchesHomeAssistant:
         assert ("alias" in entry) == ha_kept_alias, (
             f"HA's friendly_name is {ha_attrs.get('friendly_name')!r} (alias from the first file "
             f"{'kept' if ha_kept_alias else 'dropped'}); the companion resolved {entry!r}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Which directory an include is relative to, when the including file is a symlink (D-28)
+# ---------------------------------------------------------------------------
+#
+# `CTX_LINK/list.yaml` is a symlink to `CTX_REAL/list.yaml`, and that file says
+# `- !include leaf.yaml`. Both directories hold a `leaf.yaml`, each one automation
+# with its own id. Joined to the name the include chain used (the link's
+# directory), HA loads `hactl_incctx_lexical`; joined to the file's real
+# directory, `hactl_incctx_real`. The walks used to disagree on exactly this.
+
+CTX_LINK = "hactl_incctx_link"
+CTX_REAL = "hactl_incctx_real"
+CTX_TOKEN = "sensor.hactl_incctx_probe"
+
+
+def _ctx_leaf(slug: str) -> str:
+    return f"id: {slug}\nalias: {slug}\ndescription: watches {CTX_TOKEN}\ntrigger: []\naction: []\n"
+
+
+@pytest.fixture()
+def symlinked_includer(
+    companion_url: str, auth_headers: dict[str, str], ha_url: str, ha_token: str, _ha_ready: None
+) -> Any:
+    original = _read_config_file(companion_url, auth_headers, "configuration.yaml")
+    assert original is not None
+    _seed(
+        {
+            f"{CTX_REAL}/list.yaml": "- !include leaf.yaml\n",
+            f"{CTX_REAL}/leaf.yaml": _ctx_leaf("hactl_incctx_real"),
+            f"{CTX_LINK}/leaf.yaml": _ctx_leaf("hactl_incctx_lexical"),
+        }
+    )
+    subprocess.run(
+        ["docker", "compose", "-f", COMPOSE_FILE, "exec", "-T", "companion", "python3", "-"],
+        input=f"import os\nos.symlink('../{CTX_REAL}/list.yaml', '/config/{CTX_LINK}/list.yaml')\n",
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    wiring = f"\nautomation hactlincctx: !include {CTX_LINK}/list.yaml\n"
+    try:
+        r = _write_config_file(companion_url, auth_headers, "configuration.yaml", original.rstrip("\n") + wiring)
+        assert r.status_code == 200, f"HA rejected the probe wiring: {r.text}"
+        _reload(ha_url, ha_token, "automation")
+        yield
+    finally:
+        _write_config_file(companion_url, auth_headers, "configuration.yaml", original)
+        _remove(CTX_LINK, CTX_REAL)
+        _reload(ha_url, ha_token, "automation")
+
+
+@pytest.mark.usefixtures("symlinked_includer")
+class TestIncludeContextMatchesHomeAssistant:
+    def test_an_include_is_joined_to_the_name_the_chain_used(
+        self, companion_url: str, auth_headers: dict[str, str], ha_url: str, ha_token: str
+    ) -> None:
+        """HA's answer, then every walk's: ref scan and the resolver name the leaf HA loaded."""
+        lexical = _entity_is_live(ha_url, ha_token, "automation.hactl_incctx_lexical")
+        real = _entity_is_live(ha_url, ha_token, "automation.hactl_incctx_real")
+        assert lexical != real, f"HA loaded lexical={lexical}, real={real}: the probe did not separate the two rules"
+        loaded_dir = CTX_LINK if lexical else CTX_REAL
+
+        r = requests.get(f"{companion_url}/v1/ref/scan", params={"target": CTX_TOKEN}, headers=auth_headers, timeout=30)
+        assert r.status_code == 200, r.text
+        locations = {hit["location"] for hit in r.json()["hits"]}
+        assert locations == {f"{loaded_dir}/leaf.yaml"}, (
+            f"HA loaded the leaf in {loaded_dir}/; ref scan walked {sorted(locations)}"
+        )
+
+        r = requests.get(
+            f"{companion_url}/v1/config/file",
+            params={"path": f"{CTX_LINK}/list.yaml", "resolve": "true"},
+            headers=auth_headers,
+            timeout=15,
+        )
+        assert r.status_code == 200, r.text
+        resolved = YAML(typ="safe").load(StringIO(r.json()["content"]))
+        assert [item["id"] for item in resolved] == ["hactl_incctx_lexical" if lexical else "hactl_incctx_real"], (
+            f"HA loaded the leaf in {loaded_dir}/; the resolver inlined {resolved!r}"
         )

@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from aiohttp.test_utils import TestClient
 
 from companion import __version__
 from companion.openapi import ENDPOINT_META, generate_spec, write_spec
@@ -153,3 +154,61 @@ def test_write_endpoints_do_not_leak_capability_schema(method: str, path: str) -
     assert not (_CAPABILITY_FIELDS & set(props)), (
         f"{method} {path} leaked capability-report fields into its schema: {set(props) & _CAPABILITY_FIELDS}"
     )
+
+
+# D-30: the domain lists the spec carries are the routes' own.
+
+
+def _param(method: str, path: str, name: str) -> dict[str, object]:
+    params = ENDPOINT_META[(method, path)]["parameters"]
+    assert isinstance(params, list)
+    return next(p for p in params if p["name"] == name)
+
+
+def test_domain_enums_are_the_routes_own_lists() -> None:
+    from companion.domains import HELPER_DOMAINS, READABLE_HELPER_DOMAINS, TEMPLATE_ENTITY_DOMAINS
+    from companion.routes import helpers, templates
+
+    assert set(_param("POST", "/v1/config/template", "domain")["schema"]["enum"]) == set(TEMPLATE_ENTITY_DOMAINS)  # type: ignore[index]
+    assert set(templates._ENTITY_DOMAINS) == set(TEMPLATE_ENTITY_DOMAINS)
+    for method, path in (
+        ("GET", "/v1/config/helpers"),
+        ("POST", "/v1/config/helper"),
+        ("PUT", "/v1/config/helper"),
+        ("DELETE", "/v1/config/helper"),
+    ):
+        assert set(_param(method, path, "domain")["schema"]["enum"]) == set(HELPER_DOMAINS), (method, path)  # type: ignore[index]
+    assert helpers.ALLOWED_DOMAINS == HELPER_DOMAINS
+    assert helpers.STORAGE_DOMAINS == READABLE_HELPER_DOMAINS
+    spec = generate_spec()
+    schemas = spec["paths"]["/v1/config/helpers"]["get"]["responses"]["200"]["content"]["application/json"]  # type: ignore[index]
+    item = schemas["schema"]["properties"]["helpers"]["items"]  # type: ignore[index]
+    assert set(item["properties"]["domain"]["enum"]) == set(READABLE_HELPER_DOMAINS)  # type: ignore[index]
+
+
+async def test_a_domain_outside_the_enum_is_refused(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path
+) -> None:
+    """The enum documents a refusal the routes already made: 400 naming the domain, for any other value."""
+    (config_dir / "configuration.yaml").write_text("template: !include template.yaml\n", encoding="utf-8")
+    (config_dir / "template.yaml").write_text("[]\n", encoding="utf-8")
+    for method, path, wrong in (
+        ("GET", "/v1/config/helpers?domain=input_button", "input_button"),
+        ("POST", "/v1/config/helper?domain=light", "light"),
+        ("PUT", "/v1/config/helper?id=x&domain=light", "light"),
+        ("DELETE", "/v1/config/helper?id=x&domain=light", "light"),
+        ("POST", "/v1/config/template?domain=climate", "climate"),
+    ):
+        resp = await client.request(method, path, headers=auth_headers, data="name: x\nstate: '1'\nunique_id: u\n")
+        body = await resp.text()
+        assert resp.status == 400, (method, path, resp.status, body)
+        assert wrong in body, (method, path, body)
+
+
+def test_readme_api_table_is_current() -> None:
+    """README.md's API table is generated from ENDPOINT_META; `make readme` rewrites it."""
+    from companion.openapi import readme_with_table
+
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    assert readme == readme_with_table(readme), "README.md's API table is stale: run `make readme`"
+    assert readme.count("| `/v1/") == len(ENDPOINT_META)
