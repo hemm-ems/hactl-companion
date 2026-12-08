@@ -1,3 +1,11 @@
+## 2026.12.3
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+
+
+**Full Changelog**: https://github.com/hemm-ems/hactl-companion/compare/v2026.12.2...v2026.12.3
+
 ## 2026.12.2
 
 <!-- Release notes generated using configuration in .github/release.yml at main -->
