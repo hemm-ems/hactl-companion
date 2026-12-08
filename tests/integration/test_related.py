@@ -79,7 +79,7 @@ class TestRelatedEntity:
         assert {
             "entity_id": YAML_PEER_ENTITY_ID,
             "relationship": "yaml-reference",
-            "detail": "configuration.yaml",
+            "detail": "configuration.yaml:hactl_related_graph.exact_pair",
         } in related
 
         related_ids = {item["entity_id"] for item in related}

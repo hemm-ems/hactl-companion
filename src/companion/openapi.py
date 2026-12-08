@@ -631,7 +631,10 @@ _RELATED_ENTITY_SCHEMA = {
                         "description": (
                             "How the two are related: config-entry-reference, referenced-entity, "
                             "device-reference, yaml-reference (entities co-occurring in one YAML node), "
-                            "or automation-reference. automation-reference means an automation's config "
+                            "or automation-reference. yaml-reference: detail is 'file:path-within-file' "
+                            "of the smallest node holding both (just 'file' when that is the file's "
+                            "root), one row per such node; two entities in different files never "
+                            "co-occur. automation-reference means an automation's config "
                             "mentions the queried entity; entity_id is then the automation's entity_id "
                             "(registry-resolved via its unique_id, else derived from its alias) and "
                             "detail is 'file:path-within-file (alias)'."
