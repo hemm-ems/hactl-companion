@@ -15,7 +15,7 @@ dev = [
     "ruff>=0.17.6",
     "mypy>=2.4.1",
     "openapi-spec-validator>=0.9.0",
-    "import-linter>=2.1",
+    "import-linter>=2.17",
 ]
 integration = [
     "pytest>=9.2.0",
