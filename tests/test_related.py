@@ -166,7 +166,7 @@ async def test_related_entity_yaml_exact_value_relation(
     assert {
         "entity_id": YAML_PEER_ENTITY_ID,
         "relationship": "yaml-reference",
-        "detail": "configuration.yaml",
+        "detail": "configuration.yaml:hactl_related_graph.exact_pair",
     } in data["related"]
 
 
@@ -521,5 +521,133 @@ async def test_related_yaml_relations_survive_one_unreadable_include(
     assert {
         "entity_id": YAML_PEER_ENTITY_ID,
         "relationship": "yaml-reference",
-        "detail": "configuration.yaml",
+        "detail": "configuration.yaml:hactl_related_graph.exact_pair",
     } in data["related"]
+
+
+# hactl-companion #201 / D-31: a `yaml-reference` row names the file and the node
+# the two entities co-occur in, not a constant `configuration.yaml`. Shaped like
+# the live house that found it: the co-occurrence sits in a package pulled in by
+# `homeassistant: packages: !include_dir_named packages`, and a second one in a
+# file reached by a plain `!include`.
+U1_PACKAGE = """\
+automation:
+  - id: u1_forwarder
+    alias: U1 Forwarder
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.u1_tag
+        to: 'on'
+    actions:
+      - action: script.turn_on
+        target:
+          entity_id: script.u1_licht_signal
+"""
+
+U1_GROUPS = """\
+u1_group:
+  name: U1
+  entities:
+    - light.u1
+    - switch.u1
+u1_signal:
+  name: U1 Signal
+  entities:
+    - script.u1_licht_signal
+    - light.u1
+"""
+
+U1_AUTOMATION_ENTITY_ID = "automation.u1_forwarder"
+
+
+def _seed_u1(config_dir: Path) -> None:
+    (config_dir / "packages" / "u1_spoolman.yaml").write_text(U1_PACKAGE, encoding="utf-8")
+    (config_dir / "groups.yaml").write_text(U1_GROUPS, encoding="utf-8")
+    with (config_dir / "configuration.yaml").open("a", encoding="utf-8") as stream:
+        stream.write("group: !include groups.yaml\n")
+    _write_registry(
+        config_dir,
+        [
+            {"entity_id": "binary_sensor.u1_tag", "platform": "mqtt", "unique_id": "u1_tag"},
+            {"entity_id": "script.u1_licht_signal", "platform": "script", "unique_id": "u1_licht_signal"},
+            {"entity_id": "light.u1", "platform": "mqtt", "unique_id": "u1_light"},
+            {"entity_id": "switch.u1", "platform": "mqtt", "unique_id": "u1_switch"},
+            {"entity_id": U1_AUTOMATION_ENTITY_ID, "platform": "automation", "unique_id": "u1_forwarder"},
+        ],
+    )
+
+
+async def test_related_yaml_reference_names_the_file_and_node(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    config_dir: Path,
+) -> None:
+    """A co-occurrence in a package names the package and the node, as automation-reference does."""
+    _seed_u1(config_dir)
+
+    resp = await client.get("/v1/related/entity?entity_id=script.u1_licht_signal", headers=auth_headers)
+
+    assert resp.status == 200
+    data = await resp.json()
+    assert _relations(data, "yaml-reference") == {
+        ("binary_sensor.u1_tag", "packages/u1_spoolman.yaml:automation[0]"),
+        ("light.u1", "groups.yaml:u1_signal.entities"),
+        # Two groups of one file: the smallest node holding both is the file.
+        ("switch.u1", "groups.yaml"),
+    }
+    # The row next to it, for comparison: the same file, the same node.
+    assert _relations(data, "automation-reference") == {
+        (U1_AUTOMATION_ENTITY_ID, "packages/u1_spoolman.yaml:automation[0] (U1 Forwarder)")
+    }
+
+
+async def test_related_yaml_reference_one_row_per_place(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    config_dir: Path,
+) -> None:
+    """A pair that co-occurs in two nodes gets a row for each; their common ancestors add none."""
+    _seed_u1(config_dir)
+    with (config_dir / "groups.yaml").open("a", encoding="utf-8") as stream:
+        stream.write("u1_again:\n  name: U1 again\n  entities:\n    - switch.u1\n    - light.u1\n")
+
+    resp = await client.get("/v1/related/entity?entity_id=switch.u1", headers=auth_headers)
+
+    assert resp.status == 200
+    assert _relations(await resp.json(), "yaml-reference") == {
+        ("light.u1", "groups.yaml:u1_group.entities"),
+        ("light.u1", "groups.yaml:u1_again.entities"),
+        ("script.u1_licht_signal", "groups.yaml"),
+    }
+
+
+async def test_related_yaml_reference_does_not_pair_across_files(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    config_dir: Path,
+) -> None:
+    """Two entities in different files share only the include that joins them: no row names a place."""
+    _seed_u1(config_dir)
+
+    resp = await client.get("/v1/related/entity?entity_id=binary_sensor.u1_tag", headers=auth_headers)
+
+    assert resp.status == 200
+    related = {entity for entity, _ in _relations(await resp.json(), "yaml-reference")}
+    assert related == {"script.u1_licht_signal"}
+
+
+async def test_related_yaml_reference_at_a_file_root_names_the_file(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    config_dir: Path,
+) -> None:
+    """When the smallest node holding both is the file itself, detail is the bare file."""
+    _seed_u1(config_dir)
+    (config_dir / "groups.yaml").write_text(
+        "a:\n  entities: [light.u1]\nb:\n  entities: [switch.u1]\n", encoding="utf-8"
+    )
+
+    resp = await client.get("/v1/related/entity?entity_id=switch.u1", headers=auth_headers)
+
+    assert resp.status == 200
+    assert _relations(await resp.json(), "yaml-reference") == {("light.u1", "groups.yaml")}
