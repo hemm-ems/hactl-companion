@@ -1002,7 +1002,7 @@ where a member's content lands, how a domain key's include holds entries
 (`entry_kind`), and the walk itself (`walk`). Those readers are `ref scan`,
 the load graph and mounts behind `config rm` / `block rm`, the
 `config file?resolve=true` resolver, the C-15 domain read and `ent related`'s
-automation attribution. An include is joined to the directory of the name the
+automation attribution and co-occurrence rows (D-31). An include is joined to the directory of the name the
 chain used, not the real file's (a symlinked includer), and a directory
 include never loads a member listed as `secrets.yaml`; both were observed in
 Home Assistant, not assumed. The joined path is never normalized: `..` behind a

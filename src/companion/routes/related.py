@@ -16,9 +16,8 @@ from aiohttp import web
 
 from companion.includes import Visit, entry_kind
 from companion.params import parse_bool_param
-from companion.refscan import iter_config_trees, render_path, scan_tree_for_literal
+from companion.refscan import SkipLog, iter_config_trees, render_path, scan_tree_for_literal
 from companion.routes import RouteDef
-from companion.yaml_resolver import CircularIncludeError, YamlResolver
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +33,10 @@ AUTOMATION_RELATIONSHIP = "automation-reference"
 _AUTOMATION_KEY_RE = re.compile(r"^automation(\s+\S+)?$")
 
 _NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+# A node holding more known entities than this pairs none of them: a list of
+# every light in the house says nothing about any two of them.
+_MAX_COOCCURRING = 20
 
 
 @dataclass(frozen=True)
@@ -93,7 +96,8 @@ class RelatedGraph:
         self.device_to_entities: dict[str, set[str]] = defaultdict(set)
         self.config_entry_entity_refs: dict[str, set[str]] = defaultdict(set)
         self.config_entry_device_refs: dict[str, set[str]] = defaultdict(set)
-        self.yaml_entity_refs: set[frozenset[str]] = set()
+        # pair -> every `file:path` of a smallest node holding both (D-31).
+        self.yaml_entity_refs: dict[frozenset[str], set[str]] = defaultdict(set)
         # unique_id -> entity_id for registry entries owned by the automation
         # integration; a YAML automation's unique_id is its `id:`.
         self.automation_entity_by_unique_id: dict[str, str] = {}
@@ -173,12 +177,12 @@ class RelatedGraph:
                     if ref != entity_id:
                         related.add(RelatedItem(ref, "device-reference", f"config_entry={config_entry_id}"))
 
-        for pair in self.yaml_entity_refs:
+        for pair, places in self.yaml_entity_refs.items():
             if entity_id not in pair:
                 continue
             for ref in pair:
                 if ref != entity_id:
-                    related.add(RelatedItem(ref, "yaml-reference", "configuration.yaml"))
+                    related.update(RelatedItem(ref, "yaml-reference", place) for place in places)
 
         related.update(self.automation_references(entity_id))
 
@@ -242,20 +246,23 @@ class RelatedGraph:
         return data if isinstance(data, dict) else {}
 
     def _load_yaml_refs(self) -> None:
-        config = self._base / "configuration.yaml"
-        if not config.is_file():
-            return
-        # Lenient: an include it cannot read is left out, so one bad file (a member
-        # symlinked to secrets.yaml, a target outside the config directory) costs
-        # only its own relations, not every YAML relation in the config.
-        resolver = YamlResolver(self._base, lenient=True)
-        try:
-            data = resolver.load("configuration.yaml", resolve=True)
-        except (FileNotFoundError, PermissionError, ValueError, CircularIncludeError):
-            return
-        if resolver.skipped:
-            logger.info("ent related: YAML includes left out: %s", ", ".join(resolver.skipped))
-        self.yaml_entity_refs.update(_yaml_entity_pairs(data, self.entity_ids))
+        """Co-occurrences in every config file, each walked on its own (D-31).
+
+        Per file, not on the resolved config: a resolved tree no longer knows which
+        file a node came from, so every row could only say ``configuration.yaml``
+        (hactl-companion #201). The walk steps over a file it cannot read (a member
+        symlinked to secrets.yaml, a target outside the config directory), so one
+        bad file costs only its own relations.
+        """
+        skipped = SkipLog()
+        for location, _abs_path, tree in iter_config_trees(self._base, skipped=skipped):
+            for pair, places in _yaml_cooccurrences(tree, self.entity_ids, location).items():
+                self.yaml_entity_refs[pair].update(places)
+        if skipped:
+            logger.info(
+                "ent related: YAML files left out: %s",
+                ", ".join(f"{f.location} ({f.reason})" for f in skipped.files()),
+            )
 
 
 def _entity_config_entries(entry: dict[str, Any]) -> Iterable[str]:
@@ -419,30 +426,40 @@ def _path_starts_with(path: str, prefix: str) -> bool:
     return len(path) == len(prefix) or path[len(prefix)] in ".["
 
 
-def _yaml_entity_pairs(node: Any, entity_ids: set[str]) -> set[frozenset[str]]:
-    pairs: set[frozenset[str]] = set()
+def _yaml_cooccurrences(tree: Any, entity_ids: set[str], location: str) -> dict[frozenset[str], set[str]]:
+    """Every pair of known entities one file holds together, with where (D-31).
 
-    def walk(value: Any) -> set[str]:
-        found: set[str] = set()
+    A pair's place is ``location:path`` of a *smallest* node holding both — one
+    where no single child already holds both — or bare ``location`` when that
+    node is the file's root. A pair that co-occurs in two disjoint nodes has two
+    places; the ancestors of a co-occurrence add none. A node holding more than
+    :data:`_MAX_COOCCURRING` known entities pairs none of them. Only exact string
+    values count: an id inside a Jinja template or a longer string is not one.
+    """
+    places: dict[frozenset[str], set[str]] = defaultdict(set)
+
+    def walk(value: Any, path: tuple[Any, ...]) -> set[str]:
         if isinstance(value, str):
-            if value in entity_ids:
-                found.add(value)
-            return found
+            return {value} if value in entity_ids else set()
         if isinstance(value, dict):
-            for child in value.values():
-                found.update(walk(child))
+            children = [walk(child, (*path, key)) for key, child in value.items()]
         elif isinstance(value, list):
-            for child in value:
-                found.update(walk(child))
-        if 1 < len(found) <= 20:
+            children = [walk(child, (*path, index)) for index, child in enumerate(value)]
+        else:
+            return set()
+        found: set[str] = set().union(*children)
+        if 1 < len(found) <= _MAX_COOCCURRING:
+            rendered = render_path(path)
+            place = f"{location}:{rendered}" if rendered else location
             items = sorted(found)
             for i, left in enumerate(items):
                 for right in items[i + 1 :]:
-                    pairs.add(frozenset((left, right)))
+                    if not any(left in child and right in child for child in children):
+                        places[frozenset((left, right))].add(place)
         return found
 
-    walk(node)
-    return pairs
+    walk(tree, ())
+    return places
 
 
 async def get_related_entity(request: web.Request) -> web.Response:
