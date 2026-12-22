@@ -512,13 +512,40 @@ class TestRoutesDuringStartupRetry:
         assert resp.status == 409
 
     async def test_start_waits_for_an_attempt_in_progress(self, client, auth_headers, rig, retry) -> None:
-        await retry.lock.acquire()
-        req = asyncio.create_task(client.post("/v1/wireguard/start?tunnel=wg0", headers=auth_headers))
-        await asyncio.sleep(0.05)
-        assert not req.done() and rig.calls == []
-        rig.up = True  # the attempt succeeded
-        retry.lock.release()
+        async with wg_supervisor.exclusive("wg0"):  # as an attempt holds it
+            req = asyncio.create_task(client.post("/v1/wireguard/start?tunnel=wg0", headers=auth_headers))
+            await asyncio.sleep(0.05)
+            assert not req.done() and rig.calls == []
+            rig.up = True  # the attempt succeeded
         assert (await req).status == 409
+
+    async def test_start_and_stop_never_overlap(self, client, auth_headers, rig, monkeypatch) -> None:
+        """Also with no startup retry running: two starts, and a stop during a start, take turns."""
+        monkeypatch.setattr(wg_supervisor, "_retries", {})
+        running: list[str] = []
+        overlaps: list[tuple[str, ...]] = []
+
+        async def run(*args: str, timeout: int = 30) -> tuple[int, str, str]:
+            running.append(args[1])
+            if len(running) > 1:
+                overlaps.append(tuple(running))
+            await asyncio.sleep(0.05)
+            running.remove(args[1])
+            return await rig.run(*args)
+
+        monkeypatch.setattr("companion.routes.wireguard._run_wg_cmd", run)
+
+        async def post(verb: str) -> int:
+            return (await client.post(f"/v1/wireguard/{verb}?tunnel=wg0", headers=auth_headers)).status
+
+        assert sorted(await asyncio.gather(post("start"), post("start"))) == [200, 409]
+        assert await post("stop") == 200
+        start = asyncio.create_task(post("start"))
+        await asyncio.sleep(0.02)
+        assert await post("stop") == 200
+        assert await start == 200
+        assert overlaps == []
+        assert not rig.up
 
     async def test_timed_out_start_removes_the_interface(self, client, auth_headers, rig) -> None:
         rig.up_result = web.HTTPGatewayTimeout(text="Command timed out after 30s")

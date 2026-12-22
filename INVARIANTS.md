@@ -930,7 +930,9 @@ late one too. Only "VPN off", "no config", "config refused" and an explicit
 `POST /v1/wireguard/stop` end it. The tunnel is often the only way in, so nobody
 may be able to restart the add-on. An interface counts as a started tunnel only
 when `wg-quick up` finished: a run killed by the timeout has its interface
-removed, or the next attempt would take the remains for a success.
+removed, or the next attempt would take the remains for a success. Startup
+attempts and REST starts and stops of one tunnel take turns, whether or not a
+retry is running: a stop during a start would otherwise find half a tunnel.
 
 - Enforced by: `tests/test_wg_supervisor.py::TestStartupRetry`,
   `tests/test_wireguard.py::TestRoutesDuringStartupRetry`, `tests/test_main.py`,
