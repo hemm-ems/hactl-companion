@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 from ruamel.yaml import YAML
-from ruamel.yaml.constructor import RoundTripConstructor
+from ruamel.yaml.constructor import ConstructorError, RoundTripConstructor
 from ruamel.yaml.error import MarkedYAMLError, YAMLError
 from ruamel.yaml.nodes import MappingNode, Node
 from ruamel.yaml.representer import RoundTripRepresenter
@@ -81,6 +83,73 @@ class ConfigYamlError(YAMLError):
 
     def __str__(self) -> str:
         return self.describe()
+
+
+@contextlib.contextmanager
+def config_text(location: str) -> Iterator[None]:
+    """Around the read of a config file: text that is not UTF-8 is a :class:`ConfigYamlError` naming ``location``."""
+    try:
+        yield
+    except UnicodeDecodeError as exc:
+        raise ConfigYamlError(location, f"not UTF-8 text (byte {exc.start} cannot be decoded)", None, None) from exc
+
+
+class ResolveRefusedError(Exception):
+    """A file the resolver will not or cannot read; the subclasses say which.
+
+    ``reason`` is the caller-facing sentence, naming the file relative to the
+    config directory; responses are built from it, never from ``str(exc)``
+    (CodeQL py/stack-trace-exposure): an ``OSError`` of the system's own quotes
+    the absolute path.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class OutsideConfigError(ResolveRefusedError, ValueError):
+    """The path leads out of the config directory (C-3)."""
+
+
+class DeniedFileError(ResolveRefusedError, PermissionError):
+    """The path guard refuses the file (C-3), or the system does."""
+
+
+class MissingFileError(ResolveRefusedError, FileNotFoundError):
+    """The file is not there."""
+
+
+# ---------------------------------------------------------------------------
+# A value its own tag refuses (D-32)
+# ---------------------------------------------------------------------------
+
+
+class BadValueError(ConstructorError):
+    """``!!int abc``, or a date like ``2026-13-45``: YAML that parses, with a value that cannot be built."""
+
+
+def _checked(construct: Callable[[Any, Node], Any], kind: str) -> Callable[[Any, Node], Any]:
+    """``construct``, with the error of a value it cannot convert turned into a :class:`BadValueError`.
+
+    ruamel lets Python's own ``ValueError``, ``KeyError`` or ``IndexError`` out,
+    which no ``except YAMLError`` catches and whose text quotes the value.
+    """
+
+    def checked(constructor: Any, node: Node) -> Any:
+        try:
+            return construct(constructor, node)
+        except (ValueError, LookupError) as exc:
+            raise BadValueError(None, None, f"not a valid {kind}", node.start_mark) from exc
+
+    return checked
+
+
+# On the round-trip constructor itself, at import, once: every loader here is a
+# round-trip one, each module with its own YAML().
+for _kind in ("int", "float", "bool", "timestamp"):
+    _tag = f"tag:yaml.org,2002:{_kind}"
+    RoundTripConstructor.add_constructor(_tag, _checked(RoundTripConstructor.yaml_constructors[_tag], _kind))
 
 
 # ---------------------------------------------------------------------------
@@ -283,11 +352,11 @@ class YamlResolver:
         try:
             resolved = confine(self._base, path)
         except ValueError:
-            msg = f"Path traversal not allowed: {path}"
-            raise ValueError(msg) from None
+            msg = f"Path traversal not allowed: {self._named(path)}"
+            raise OutsideConfigError(msg) from None
         if is_denied_path(resolved, self._base):
             msg = f"Access to {resolved.name} is denied"
-            raise PermissionError(msg)
+            raise DeniedFileError(msg)
         return resolved
 
     def load(self, rel_path: str, *, resolve: bool = True) -> Any:
@@ -295,7 +364,7 @@ class YamlResolver:
         target = self._check_path(self._base / rel_path)
         if not target.is_file():
             msg = f"File not found: {rel_path}"
-            raise FileNotFoundError(msg)
+            raise MissingFileError(msg)
 
         if not resolve:
             return self._parse(target, target)
@@ -310,6 +379,13 @@ class YamlResolver:
             return path.relative_to(self._base).as_posix()
         except ValueError:
             return path.name
+
+    def _named(self, path: Path) -> str:
+        """``path`` as the config wrote it: relative to the config directory, unless it was absolute."""
+        try:
+            return path.relative_to(self._base).as_posix()
+        except ValueError:
+            return str(path)
 
     def _parse(self, source: str | Path, path: Path) -> Any:
         """Parse one file (its text, or the file itself); a YAML error becomes a :class:`ConfigYamlError`."""
@@ -333,7 +409,13 @@ class YamlResolver:
             raise CircularIncludeError(self._location(path))
         visited.add(key)
 
-        data = self._parse(path.read_text(encoding="utf-8"), path)
+        try:
+            with config_text(self._location(path)):
+                text = path.read_text(encoding="utf-8")
+        except PermissionError as exc:
+            msg = f"{self._location(path)} cannot be read: permission denied"
+            raise DeniedFileError(msg) from exc
+        data = self._parse(text, path)
         if data is not None:
             data = self._walk_and_resolve(data, lexical.parent, visited)
         visited.discard(key)
@@ -425,8 +507,8 @@ class YamlResolver:
         try:
             resolved = self._check_path(path)
             if not resolved.is_file():
-                msg = f"Included file not found: {path}"
-                raise FileNotFoundError(msg)
+                msg = f"Included file not found: {self._named(path)}"
+                raise MissingFileError(msg)
             return self._resolve_file(path, visited)
         except (PermissionError, ValueError, FileNotFoundError, CircularIncludeError):
             if not self._lenient:

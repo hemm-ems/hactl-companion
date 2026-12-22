@@ -19,7 +19,15 @@ from companion.loadgraph import GraphUnreadableError, load_graph
 from companion.params import parse_bool_param
 from companion.pathguard import confine, confine_leaf, is_denied, is_denied_path
 from companion.routes import RouteDef
-from companion.yaml_resolver import CircularIncludeError, ConfigYamlError, YamlResolver, round_trip_yaml
+from companion.yaml_resolver import (
+    CircularIncludeError,
+    ConfigYamlError,
+    MissingFileError,
+    ResolveRefusedError,
+    YamlResolver,
+    config_text,
+    round_trip_yaml,
+)
 
 # The C-6 guard lives in companion.guarded since DELETE /v1/config/helper shares it (D-14); these names stay.
 _config_report = guarded.config_report
@@ -119,10 +127,10 @@ async def get_config_file(request: web.Request) -> web.Response:
         try:
             data = resolver.load(rel_path, resolve=True)
             content = target.read_text(encoding="utf-8") if data is None else resolver.dump_to_string(data)
-        except (PermissionError, ValueError) as exc:
-            raise web.HTTPForbidden(text=str(exc)) from exc
-        except FileNotFoundError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
+        except MissingFileError as exc:
+            raise web.HTTPNotFound(text=exc.reason) from exc
+        except ResolveRefusedError as exc:
+            raise web.HTTPForbidden(text=exc.reason) from exc
         except ConfigYamlError as exc:
             # 422, not a bare 500 (hactl-companion #166, D-13): the request is fine, the file cannot be
             # rendered resolved. The answer is composed here from the error's fields (file, ruamel's
@@ -137,7 +145,8 @@ async def get_config_file(request: web.Request) -> web.Response:
                 text=f"Circular include detected: {exc.location} is included again through its own includes"
             ) from exc
     else:
-        content = target.read_text(encoding="utf-8")
+        with config_text(config_location(base, target)):
+            content = target.read_text(encoding="utf-8")
 
     return web.json_response({"path": rel_path, "content": content})
 
@@ -157,7 +166,10 @@ async def get_config_block(request: web.Request) -> web.Response:
         raise web.HTTPNotFound(text=f"File not found: {rel_path}")
 
     # A YAML error is a 422 naming the file (D-23), as on GET /v1/config/file.
-    data = parse_config(yaml, target.read_text(encoding="utf-8"), config_location(base, target))
+    location = config_location(base, target)
+    with config_text(location):
+        source = target.read_text(encoding="utf-8")
+    data = parse_config(yaml, source, location)
 
     if data is None:
         raise web.HTTPNotFound(text=f"Block not found: {block_id}")
@@ -235,7 +247,8 @@ async def put_config_file(request: web.Request) -> web.Response:
     # Read existing content for diff
     old_content = ""
     if target.is_file():
-        old_content = target.read_text(encoding="utf-8")
+        with config_text(config_location(base, target)):
+            old_content = target.read_text(encoding="utf-8")
 
     if dry_run:
         diff = difflib.unified_diff(

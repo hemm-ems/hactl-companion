@@ -153,9 +153,11 @@ def _load_configuration(base: str | Path) -> dict[str, Any]:
             data = yaml.load(f)
     except (YAMLError, OSError, UnicodeDecodeError) as exc:
         msg = (
-            f"{CONFIGURATION_FILE} could not be read as YAML ({exc.__class__.__name__}), so nothing "
-            f"about it can be proven: {exc}"
+            f"{CONFIGURATION_FILE} could not be read as YAML ({exc.__class__.__name__}), "
+            "so nothing about it can be proven"
         )
+        if isinstance(exc, YAMLError):  # never str(exc): it names the absolute path (D-32)
+            msg += f": {ConfigYamlError.from_error(CONFIGURATION_FILE, exc).describe()}"
         raise NotWiredError(msg) from exc
     if not isinstance(data, dict):
         msg = f"{CONFIGURATION_FILE} is not a top-level mapping"
@@ -486,15 +488,7 @@ def _read_configuration(base: str | Path) -> dict[str, Any] | None:
     config_path = _contained_path(base, CONFIGURATION_FILE)
     if not config_path.is_file():
         return None
-    try:
-        source = read_source(base, config_path)
-    except UnicodeDecodeError as exc:
-        # Not text this service can parse; a 500 would be retried by hactl for a
-        # file that does not decode differently the second time (D-23).
-        raise ConfigYamlError(
-            CONFIGURATION_FILE, f"not UTF-8 text (byte {exc.start} cannot be decoded)", None, None
-        ) from exc
-    data = parse_config(yaml, source, CONFIGURATION_FILE)
+    data = parse_config(yaml, read_source(base, config_path), CONFIGURATION_FILE)
     if data is None:
         return {}
     if not isinstance(data, dict):

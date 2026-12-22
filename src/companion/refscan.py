@@ -42,7 +42,9 @@ from companion.includes import UNREAD, Visit, WalkObserver, walk
 from companion.mentions import skip_mentions
 from companion.surgical import splice_leaves, write_fields
 from companion.yaml_resolver import (
+    BadValueError,
     CircularIncludeError,
+    ConfigYamlError,
     YamlResolver,
     round_trip_yaml,
 )
@@ -245,13 +247,12 @@ def _load_or_skip(resolver: YamlResolver, rel: str, location: str, abs_path: Pat
     Reachability is uneven and worth stating rather than implying. ``missing``
     and ``unreadable`` are ordinary (a renamed ``!include`` target; ``!include
     secrets.yaml``, which the path guard refuses on a perfectly healthy
-    instance). ``unparseable`` and ``circular`` are near-unreachable *here*:
-    ``resolve=False`` follows no include, so no cycle can form, and ruamel
-    signals a YAML syntax error with ``YAMLError``, which is **not** a
-    ``ValueError`` and so is not caught — a malformed file aborts the scan
-    loudly today. They are classified anyway because the handler already catches
-    them, and a branch that is caught but unnamed is how a reason goes missing
-    later.
+    instance). ``unparseable`` is a file holding a value its tag refuses
+    (:class:`BadValueError`); a YAML *syntax* error is not caught, so a malformed
+    file aborts the scan loudly today. ``circular`` is near-unreachable *here*:
+    ``resolve=False`` follows no include, so no cycle can form. It is classified
+    anyway because a branch that is caught but unnamed is how a reason goes
+    missing later.
     """
     origin = SkipOrigin(abs_path, follows_includes=True)
     try:
@@ -263,6 +264,10 @@ def _load_or_skip(resolver: YamlResolver, rel: str, location: str, abs_path: Pat
     except CircularIncludeError:
         _record_skip(skipped, location, SKIP_CIRCULAR, origin)
     except ValueError:
+        _record_skip(skipped, location, SKIP_UNPARSEABLE, origin)
+    except ConfigYamlError as exc:
+        if not isinstance(exc.__cause__, BadValueError):
+            raise
         _record_skip(skipped, location, SKIP_UNPARSEABLE, origin)
     return _UNREAD
 

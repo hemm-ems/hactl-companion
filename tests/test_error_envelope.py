@@ -10,11 +10,13 @@ second time (hactl-companion #188).
 The sweep reuses the C-12 conformance probes (``RESPONSE_PROBES``, proven to
 cover every route in ``ENDPOINT_META``), so a new route is swept the moment it
 gets its probe. Each probe runs against a config whose every YAML file is then
-broken one of two ways:
+broken one of four ways:
 
 * **malformed** — not YAML at all;
 * **wrong shape** — valid YAML whose top level is a scalar, the wrong type for
-  every file the companion reads (a list or a mapping).
+  every file the companion reads (a list or a mapping);
+* **bad value** — a value its own tag refuses (``!!int hunter2``);
+* **not UTF-8** — text in another encoding.
 
 Whatever a route answers, it is JSON; an error is the envelope; nothing is a
 5xx. The fixed-file entry routes (automations, scripts, templates, helpers),
@@ -39,6 +41,10 @@ from tests.test_spec_conformance import RESPONSE_PROBES, Probe
 
 MALFORMED = "broken: [unclosed\n"
 WRONG_SHAPE = "just a scalar\n"
+# YAML that parses, with a value its own tag refuses: Python's ValueError, which quotes the value.
+BAD_VALUE = "broken: !!int hunter2\n"
+# Not UTF-8 text (a file saved as Latin-1).
+NOT_UTF8 = b"broken: caf\xe9\n"
 
 #: The routes that read one file of a fixed top-level shape (automations.yaml a
 #: list, scripts.yaml a mapping, ...). Derived from the table, not hand-listed.
@@ -50,7 +56,7 @@ ENTRY_ROUTES = {key for key in ENDPOINT_META if key[1].startswith(_ENTRY_PREFIXE
 ENTRY_FILES = ("automations.yaml", "scripts.yaml", "template.yaml", "input_boolean.yaml")
 
 
-def _break_yaml_files(config_dir: Path, content: str, only: tuple[str, ...] | None = None) -> None:
+def _break_yaml_files(config_dir: Path, content: str | bytes, only: tuple[str, ...] | None = None) -> None:
     """Overwrite every YAML file the companion could read, or only those named (backups and trash are not config)."""
     for path in config_dir.rglob("*"):
         if BACKUP_DIRNAME in path.relative_to(config_dir).parts or path.is_symlink():
@@ -58,7 +64,7 @@ def _break_yaml_files(config_dir: Path, content: str, only: tuple[str, ...] | No
         if only is not None and path.relative_to(config_dir).as_posix() not in only:
             continue
         if path.is_file() and path.suffix in (".yaml", ".yml"):
-            path.write_text(content, encoding="utf-8")
+            path.write_bytes(content if isinstance(content, bytes) else content.encode())
 
 
 def _request_kwargs(probe: Probe) -> dict[str, Any]:
@@ -87,7 +93,7 @@ async def _drive(
     method: str,
     path: str,
     index: int,
-    content: str,
+    content: str | bytes,
     only: tuple[str, ...] | None = None,
 ) -> tuple[int, Any, str]:
     probe = RESPONSE_PROBES[(method, path)][index]
@@ -129,6 +135,24 @@ async def test_a_malformed_config_never_answers_5xx_or_non_json(
     assert status < 500, f"{method} {path}: a malformed config answered {status}: {text[:300]}"
 
 
+@pytest.mark.parametrize("content", [BAD_VALUE, NOT_UTF8], ids=["bad-value", "not-utf8"])
+@pytest.mark.parametrize(("method", "path", "index"), _cases())
+async def test_an_unreadable_value_never_answers_5xx_or_quotes_it(
+    client: TestClient,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    index: int,
+    content: str | bytes,
+) -> None:
+    status, body, text = await _drive(client, config_dir, monkeypatch, method, path, index, content)
+    _assert_envelope(method, path, status, body)
+    assert status < 500, f"{method} {path}: an unreadable value answered {status}: {text[:300]}"
+    if status >= 400:
+        assert "hunter2" not in text and str(config_dir) not in text, text[:300]
+
+
 @pytest.mark.parametrize(("method", "path", "index"), _cases())
 async def test_a_wrong_shape_config_never_answers_5xx_or_non_json(
     client: TestClient,
@@ -143,7 +167,15 @@ async def test_a_wrong_shape_config_never_answers_5xx_or_non_json(
     assert status < 500, f"{method} {path}: a wrong-shape config answered {status}: {text[:300]}"
 
 
-@pytest.mark.parametrize("content", [pytest.param(MALFORMED, id="malformed"), pytest.param(WRONG_SHAPE, id="shape")])
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(MALFORMED, id="malformed"),
+        pytest.param(WRONG_SHAPE, id="shape"),
+        pytest.param(BAD_VALUE, id="bad-value"),
+        pytest.param(NOT_UTF8, id="not-utf8"),
+    ],
+)
 @pytest.mark.parametrize(
     ("method", "path"), [pytest.param(m, p, id=f"{m} {p}") for m, p in sorted(ENTRY_ROUTES, key=lambda k: k[::-1])]
 )
@@ -153,7 +185,7 @@ async def test_an_entry_route_answers_422_for_its_own_broken_file(
     monkeypatch: pytest.MonkeyPatch,
     method: str,
     path: str,
-    content: str,
+    content: str | bytes,
 ) -> None:
     """Every fixed-file entry route: its own file broken (configuration.yaml intact) is a 422, never a 5xx.
 
@@ -209,6 +241,60 @@ async def test_a_malformed_file_is_422_naming_it_and_where(
     assert message.startswith(f"{file}: "), message
     assert "line " in message and "column " in message, message
     assert "hunter2" not in message, message
+
+
+@pytest.mark.parametrize(
+    ("text", "status", "message"),
+    [
+        (b"x: !!int hunter2\n", 422, "t.yaml: not a valid int (line 1, column 4)"),
+        (b"x: !!bool hunter2\n", 422, "t.yaml: not a valid bool (line 1, column 4)"),
+        (b"ok: 1\nx: 2026-13-45\n", 422, "t.yaml: not a valid timestamp (line 2, column 4)"),
+        (b"x: caf\xe9\n", 422, "t.yaml: not UTF-8 text (byte 6 cannot be decoded)"),
+        (b"x: !include bad.yaml\n", 422, "bad.yaml: not a valid int (line 1, column 4)"),
+        (b"x: !include gone.yaml\n", 404, "Included file not found: gone.yaml"),
+        (b"x: !include ../../etc/passwd\n", 403, "Path traversal not allowed: ../../etc/passwd"),
+        (b"x: !include /etc/passwd\n", 403, "Path traversal not allowed: /etc/passwd"),
+        (b"x: !include secrets.yaml\n", 403, "Access to secrets.yaml is denied"),
+    ],
+)
+async def test_the_resolved_read_names_the_file_and_nothing_of_the_server(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path, text: bytes, status: int, message: str
+) -> None:
+    """D-32: no server path, no quoted value, and a broken file is 422, not 403."""
+    (config_dir / "t.yaml").write_bytes(text)
+    (config_dir / "bad.yaml").write_text("x: !!int hunter2\n", encoding="utf-8")
+    resp = await client.get("/v1/config/file?path=t.yaml&resolve=true", headers=auth_headers)
+    assert (resp.status, (await resp.json())["error"]["message"]) == (status, message)
+
+
+async def test_a_file_the_system_refuses_is_403_without_its_path(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (config_dir / "t.yaml").write_text("x: 1\n", encoding="utf-8")
+
+    def refuse(self: Path, *_args: Any, **_kwargs: Any) -> str:
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(Path, "read_text", refuse)
+    resp = await client.get("/v1/config/file?path=t.yaml&resolve=true", headers=auth_headers)
+    assert resp.status == 403
+    assert (await resp.json())["error"]["message"] == "t.yaml cannot be read: permission denied"
+
+
+async def test_a_bad_value_in_the_request_body_is_a_400(client: TestClient, auth_headers: dict[str, str]) -> None:
+    resp = await client.post("/v1/config/script?id=x", data="sequence: !!int abc\n", headers=auth_headers)
+    assert resp.status == 400, await resp.text()
+
+
+async def test_ref_scan_steps_over_a_file_with_a_bad_value_and_says_so(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path
+) -> None:
+    (config_dir / "configuration.yaml").write_text("a: !include bad.yaml\nb: light.kitchen\n", encoding="utf-8")
+    (config_dir / "bad.yaml").write_text("x: !!int light.kitchen\n", encoding="utf-8")
+    resp = await client.get("/v1/ref/scan?target=light.kitchen", headers=auth_headers)
+    body = await resp.json()
+    assert resp.status == 200, body
+    assert [(s["location"], s["reason"]) for s in body["skipped"]] == [("bad.yaml", "unparseable")]
 
 
 async def test_an_unhandled_exception_is_a_500_envelope_naming_only_its_class(

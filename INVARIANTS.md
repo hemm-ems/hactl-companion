@@ -313,15 +313,18 @@ class, never its text, with the traceback in the log (D-23).
 A config file the companion cannot read as config is the server's data, not a
 server fault, and answers **422** on every route, not only on
 `GET /v1/config/file` (D-13, D-23): not valid YAML, includes that form a cycle,
-or a fixed-shape file (`automations.yaml`, `scripts.yaml`, `template.yaml`, a
-helper file) whose top level is the wrong type. hactl retries an idempotent
+holds a value its own tag refuses (`!!int abc`, a date like `2026-13-45`), is
+not UTF-8 text, or is a fixed-shape file (`automations.yaml`, `scripts.yaml`,
+`template.yaml`, a helper file) whose top level is the wrong type. No error
+quotes a value from the file or an absolute path of the server (D-32). hactl retries an idempotent
 5xx three times, and a file does not parse differently the second time. The
 mapping lives in middleware, so a new route inherits it.
 
 - Enforced by: `tests/test_error_envelope.py` — every route in `ENDPOINT_META`
   is driven with its conformance probes against a config whose YAML files are
-  all malformed, and again with every file the wrong top-level type: no
-  answer is a 5xx and every error is the envelope. Every fixed-file entry
+  all malformed, and again with every file the wrong top-level type, holding a
+  value its tag refuses, or not UTF-8: no answer is a 5xx and every error is
+  the envelope. Every fixed-file entry
   route, with only its own file broken, answers 422 (a create whose
   `configuration.yaml` cannot be read refuses earlier, with C-10's 400). An
   exception escaping a handler is a 500 envelope naming only its class.

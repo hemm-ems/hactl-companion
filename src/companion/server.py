@@ -167,7 +167,7 @@ async def config_error_middleware(
     try:
         return await handler(request)
     except UnknownIncludeTagError as exc:
-        raise web.HTTPBadRequest(text=str(exc)) from exc
+        raise web.HTTPBadRequest(text=exc.reason) from exc
     except ConfigShapeError as exc:
         # Built from the error's fields, not str(exc) (CodeQL py/stack-trace-exposure).
         raise web.HTTPUnprocessableEntity(text=f"{exc.location} must be a top-level {exc.shape}") from exc
