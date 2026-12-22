@@ -52,7 +52,14 @@ class UnknownIncludeTagError(Exception):
     invisible to ``ent related``, ``ref scan`` and ``config file`` (one of the
     five root causes of hactl#81) while every test stayed green. Degrading was
     the bug; failing loudly is the fix.
+
+    ``reason`` is the caller-facing sentence; responses are built from it, never
+    from ``str(exc)`` (CodeQL py/stack-trace-exposure).
     """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 @dataclass(frozen=True)

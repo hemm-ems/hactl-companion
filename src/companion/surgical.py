@@ -67,7 +67,9 @@ from ruamel.yaml.error import YAMLError
 
 from companion import atomicio
 from companion.backups import make_backup
+from companion.config_errors import config_location
 from companion.pathguard import is_denied_path, is_within
+from companion.yaml_resolver import config_text
 
 #: What the route did to the container it loaded.
 #:
@@ -113,9 +115,10 @@ def read_source(base: str | Path, path: str | Path) -> str:
     as LF and every splice would write it back LF — the whole file changed, under
     a promise that only one entry did. Reading with ``newline=""`` keeps the
     bytes honest; :func:`_splice` then emits its replacement in the file's own
-    convention.
+    convention. A file that is not UTF-8 is a 422 naming it (D-32).
     """
-    with open(contained(base, path), encoding="utf-8", newline="") as stream:
+    target = contained(base, path)
+    with config_text(config_location(base, Path(target))), open(target, encoding="utf-8", newline="") as stream:
         return stream.read()
 
 
