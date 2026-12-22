@@ -17,8 +17,9 @@ import itertools
 import json
 import logging
 import time
+import weakref
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from aiohttp import web
@@ -73,12 +74,15 @@ class _RetryState:
     attempt: int = 1  # attempts made; the first is the one before serving
     next_retry_ts: float | None = None  # None while an attempt runs
     task: asyncio.Task[None] | None = None
-    # Held by an attempt and by a REST start/stop, so they never run wg-quick at once.
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 # Startups still being retried, by tunnel. Gone once the tunnel is up.
 _retries: dict[str, _RetryState] = {}
+
+# One lock per tunnel, held by a startup attempt and by a REST start/stop, so
+# they never run wg-quick at once. Weak: a lock lives as long as someone holds
+# or awaits it, so tunnel names from requests do not pile up.
+_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
 
 def load_options(path: Path = _OPTIONS_PATH) -> VPNOptions | None:
@@ -291,7 +295,7 @@ async def _retry_startup(opts: VPNOptions, state: _RetryState) -> None:
         logger.info("wg %s: next start attempt in %ds", tunnel, int(delay))
         state.next_retry_ts = time.time() + delay
         await asyncio.sleep(delay)
-        async with state.lock:
+        async with exclusive(tunnel):
             state.next_retry_ts = None
             state.attempt += 1
             result = await reconcile(opts, fallback_dir=_FALLBACK_DIR)
@@ -321,12 +325,11 @@ def cancel_retry(tunnel: str) -> bool:
 
 @contextlib.asynccontextmanager
 async def exclusive(tunnel: str) -> AsyncIterator[None]:
-    """Wait out a startup attempt in progress, and keep the next one out."""
-    state = _retries.get(tunnel)
-    if state is None:
-        yield
-        return
-    async with state.lock:
+    """Wait out a start, stop or startup attempt in progress, and keep the next one out."""
+    lock = _locks.get(tunnel)
+    if lock is None:
+        lock = _locks[tunnel] = asyncio.Lock()
+    async with lock:
         yield
 
 
