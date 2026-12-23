@@ -174,6 +174,9 @@ the `<trash_id>.restored.json` record.
 `DELETE /v1/config/block` (D-11) edits a file that stays, so it is backed up
 like any other write, before the file is written; the answer names the backup.
 
+Backups made in the same second get names of their own (`-02`, `-03`, …), so
+none replaces another (D-34).
+
 The one write without a backup is `POST /v1/config/trash/empty` (D-12): what it
 deletes is the trash itself, the backup of a removal, and a backup of it would
 be another trash that nothing can empty. It is the deliberate exception, asked
@@ -238,6 +241,11 @@ the removal added restores the backup (400), and so does a check that cannot
 run after the write (503); unavailable before it, nothing is written. A file
 Home Assistant does not load is not validated. The dry run reports `loaded` and
 never runs the check.
+
+An applied `POST /v1/config/backups/restore` is a whole-file write and validated
+like `PUT` (D-34). An applied `POST /v1/config/split` of a file Home Assistant
+loads is validated the same way; its undo restores the old file first and then
+removes the new one, with the directories made for it (C-25).
 
 - Enforced by: `tests/test_invariants.py::test_no_write_validates_by_the_verdict_alone`
   (every file-mutating route: which ones reach `check_config` is declared, each
@@ -1050,6 +1058,26 @@ route modules were removed.
   (`lint-imports`), and `tests/test_layering.py` (the tree keeps the contract;
   each of the four contracts goes red on a copy with one forbidden import
   planted, two of them the imports D-29 removed)
+
+## C-25 — A split changes no loaded value
+
+`POST /v1/config/split` moves one top-level block into a file of its own. It is
+refused unless the new file parses to exactly the value the key had, and the
+old file to its old tree with that value replaced by the include, every key in
+the same order (D-33). The bytes are the block's own, less their indentation;
+nothing is re-emitted and there is no whole-file fallback. A block whose text
+would mean something else in another directory (a relative `!include`, a
+`!secret` another `secrets.yaml` could answer) keeps its directory. The target
+is never a file that exists or that an include would load a second time.
+
+Both files are written or neither: the new one first, which nothing loads until
+the old one names it.
+
+- Enforced by: `tests/test_config_split.py` (every refusal with the disk
+  unchanged, both texts byte for byte, `::test_a_new_problem_or_a_dead_check_undoes_both_files`,
+  `::test_a_failing_second_write_removes_the_first`),
+  `tests/integration/test_live.py::TestConfigSplit` (Home Assistant's own check
+  before and after)
 
 ---
 

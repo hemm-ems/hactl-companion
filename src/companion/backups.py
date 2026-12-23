@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import glob
+import re
 import stat
 from datetime import UTC, datetime
 from pathlib import Path
@@ -50,11 +51,33 @@ def make_backup(path: str | Path, *, base: str | Path, keep: int = MAX_BACKUPS) 
     dest_dir = backup_dir(path)
     dest_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
-    backup_name = f"{path.name}.bak.{timestamp}"
+    backup_name = _free_name(dest_dir, f"{path.name}.bak.{timestamp}")
     # Whole or not at all (C-22): a half backup would be what a rollback restores.
     atomicio.atomic_write(dest_dir / backup_name, path.read_bytes(), mode=stat.S_IMODE(path.stat().st_mode))
     _prune_backups(path, keep=keep)
     return backup_name
+
+
+def _free_name(directory: Path, name: str) -> str:
+    """``name``, or ``name-02``, ``-03``… when there are backups of the same second: none replaces another.
+
+    It counts on from the highest suffix there, not into a gap the prune left,
+    and the suffix sorts after the bare name, so name order stays age order.
+    """
+    suffixes = [p.name[len(name) :] for p in directory.glob(f"{glob.escape(name)}*")]
+    taken = [int(s[1:]) if s else 1 for s in suffixes if re.fullmatch(r"(-\d+)?", s)]
+    return f"{name}-{max(taken) + 1:02d}" if taken else name
+
+
+def list_backups(path: str | Path, *, base: str | Path) -> list[tuple[str, int]]:
+    """``(name, bytes)`` of every backup of ``path``, newest first."""
+    path = confine(base, path)
+    pattern = re.compile(re.escape(path.name) + r"\.bak\.\d{8}T\d{6}(-\d+)?")
+    directory = backup_dir(path)
+    if not directory.is_dir():
+        return []
+    found = [p for p in directory.iterdir() if pattern.fullmatch(p.name) and p.is_file() and not p.is_symlink()]
+    return [(p.name, p.stat().st_size) for p in sorted(found, reverse=True)]
 
 
 def _prune_backups(path: Path, *, keep: int) -> None:
