@@ -527,6 +527,16 @@ def _with_whole_file_rewrite(probes: tuple[Probe, ...], filename: str) -> tuple[
     return (*probes, derived)
 
 
+_CONFIG_BACKUP = "configuration.yaml.bak.20260101T000000"
+
+
+def _seed_config_backup(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    directory = config_dir / ".hactl_backups"
+    directory.mkdir(exist_ok=True)
+    text = (config_dir / "configuration.yaml").read_text(encoding="utf-8")
+    (directory / _CONFIG_BACKUP).write_text(text + "# older\n", encoding="utf-8")
+
+
 RESPONSE_PROBES: dict[tuple[str, str], tuple[Probe, ...]] = {
     ("GET", "/v1/health"): (Probe("/v1/health"),),
     ("GET", "/v1/status"): (Probe("/v1/status"),),
@@ -622,6 +632,38 @@ RESPONSE_PROBES: dict[tuple[str, str], tuple[Probe, ...]] = {
             "/v1/config/block?path=configuration.yaml&key=shell_command%20extra",
             label="include",
             expect={"status": "dry_run", "orphaned": ["shell_extra.yaml"]},
+        ),
+    ),
+    ("GET", "/v1/config/split"): (Probe("/v1/config/split?path=configuration.yaml", setup=_seed_block_target),),
+    ("POST", "/v1/config/split"): (
+        Probe(
+            "/v1/config/split",
+            label="dry",
+            json_body={"path": "configuration.yaml", "key": "shell_command"},
+            setup=_seed_block_target,
+            expect={"status": "dry_run", "target": "shell_command.yaml", "loaded": True},
+        ),
+        Probe(
+            "/v1/config/split",
+            label="apply",
+            json_body={"path": "configuration.yaml", "key": "shell_command", "dry_run": False},
+            expect={"status": "split", "validated": True},
+        ),
+    ),
+    ("GET", "/v1/config/backups"): (Probe("/v1/config/backups?path=configuration.yaml", setup=_seed_config_backup),),
+    ("POST", "/v1/config/backups/restore"): (
+        Probe(
+            "/v1/config/backups/restore",
+            label="dry",
+            json_body={"path": "configuration.yaml", "backup": _CONFIG_BACKUP},
+            setup=_seed_config_backup,
+            expect={"status": "dry_run"},
+        ),
+        Probe(
+            "/v1/config/backups/restore",
+            label="apply",
+            json_body={"path": "configuration.yaml", "backup": _CONFIG_BACKUP, "dry_run": False},
+            expect={"status": "restored", "validated": True},
         ),
     ),
     ("GET", "/v1/config/block"): (

@@ -39,6 +39,14 @@ _CONFIG_BLOCK_SCHEMA = {
     "type": "object",
     "properties": {"path": {"type": "string"}, "id": {"type": "string"}, "content": {"type": "string"}},
 }
+_BASE_SHA_ANSWER_DESC = (
+    "Dry run: the sha256 of the file this preview was made from (`none` when there is no file). Sent back as "
+    "`base_sha256`, it makes the apply refuse (409) when the file changed since."
+)
+_BASE_SHA_PARAM_DESC = (
+    "The `base_sha256` a dry run answered (`none`: the file must not exist). When the file is another one now, "
+    "the answer is a 409 and nothing is written. Without it the write does not look."
+)
 _CONFIG_WRITE_SCHEMA = {
     "type": "object",
     "required": ["status"],
@@ -46,6 +54,7 @@ _CONFIG_WRITE_SCHEMA = {
         "status": {"type": "string"},
         # dry-run returns a diff; apply returns whether validation ran and the backup name.
         "diff": {"type": "string"},
+        "base_sha256": {"type": "string", "description": _BASE_SHA_ANSWER_DESC},
         "validated": {
             "type": "boolean",
             "description": (
@@ -76,7 +85,10 @@ _CONFIG_FILE_DESC = (
     "and column; `resolve=false` still answers the text."
 )
 _CONFIG_WRITE_DESC = (
-    "Writes the whole file. Dry run by default (C-4): the answer is a unified diff and nothing is written. On "
+    "Writes the whole file; a missing parent directory is created. Dry run by default (C-4): the answer is a "
+    "unified diff and nothing is written. Refused: `secrets.yaml` and `.storage` (403, C-3), `hactl/` and any "
+    "`.hactl_backups` (409), a file that is not `*.yaml`/`*.yml` (400), a file that changed since the preview "
+    "named by `base_sha256` (409). On "
     "apply the prior content is backed up (C-5) and Home Assistant's `check_config` runs before and after the "
     "write. An error or warning line the write added restores the backup (400, naming the lines; a brand-new "
     "file is removed instead), and so does a check that cannot run after the write (503); a check that cannot "
@@ -506,6 +518,210 @@ _CONFIG_BLOCK_RM_DESC = (
     "so does a check that cannot run after it (503); one that cannot run before it writes nothing (503). "
     "Nothing is reloaded: the change takes effect after a restart or the domain's reload (`takes_effect`)."
 )
+# `/v1/config/split` (C-25, D-33) and `/v1/config/backups` (D-34).
+
+
+def _dry_run_field() -> dict[str, object]:
+    """The body's ``dry_run``; a fresh dict per use, so the spec has no anchors."""
+    return {"type": "boolean", "default": True, "description": "A JSON boolean; anything else is a 400."}
+
+
+_CONFIG_SPLIT_LIST_SCHEMA = {
+    "type": "object",
+    "required": ["path", "lines", "blocks", "duplicates"],
+    "properties": {
+        "path": {"type": "string", "description": "The file, relative to the config directory."},
+        "lines": {"type": "integer", "description": "Lines in the file."},
+        "blocks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["key", "line", "lines", "target", "recommended", "reason"],
+                "properties": {
+                    "key": {"type": "string", "description": "The top-level key, its label included (`sensor old`)."},
+                    "line": {"type": "integer", "description": "The key's 1-based line."},
+                    "lines": {"type": "integer", "description": "Lines from the key to its last content line."},
+                    "target": {
+                        "type": "string",
+                        "nullable": True,
+                        "description": (
+                            "The file a split writes when `to` is not given, beside the source. Null when the block "
+                            "cannot be split."
+                        ),
+                    },
+                    "recommended": {"type": "boolean", "description": "True when nothing speaks against moving it."},
+                    "reason": {
+                        "type": "string",
+                        "nullable": True,
+                        "description": "Why it stays, or what speaks against moving it. Null when recommended.",
+                    },
+                },
+            },
+        },
+        "duplicates": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "Keys the file has more than once. Home Assistant loads only the last one and `check_config` says "
+                "nothing (observed, HA 2026.12.3). While there is one, no block of the file can be split."
+            ),
+        },
+    },
+}
+_CONFIG_SPLIT_LIST_DESC = (
+    "Read only. Every top-level block with its size, the file it could move to, and why it stays when it does. "
+    "`automation`, `script` and `scene` go to the file Home Assistant's own editor writes. Refused: a file that "
+    "is not a YAML mapping of blocks (409), and the paths `PUT /v1/config/file` refuses."
+)
+_CONFIG_SPLIT_DESC = (
+    "Moves one top-level block of a YAML file into a new file and leaves `<key>: !include <file>` in its place. "
+    "Dry run by default (C-4); it makes every check the apply makes except `check_config`.\n\n"
+    "The block's own bytes move, less their indentation: comments and quoting stay as they are. Runs of blank "
+    "lines the block leaves behind collapse to one. Nothing is written unless the move is proven: the new file "
+    "parses to the value the key had, and the old file to its old tree with that value replaced by the include, "
+    "every key in the same order. There is no whole-file fallback.\n\n"
+    "Refused with 409: a target that exists, or that Home Assistant would load a second time through an "
+    "`!include_dir_*`; `homeassistant:`; a block that is already an `!include`, a single value, empty, in flow "
+    "style, or tied to the rest of the file by an anchor; a file with a duplicated key; a block holding an "
+    "`!include` (or a `!secret` another `secrets.yaml` could answer) that would change directory; a file that "
+    "changed since the preview (`base_sha256`). 404: the file or the key is not there.\n\n"
+    "On apply the old file is backed up (C-5) and the new one written first. When Home Assistant loads the file, "
+    "`check_config` runs before and after: a new error or warning line, or a check that cannot run after the "
+    "write, restores the old file and removes the new one (400 or 503). Nothing needs a restart or a reload: "
+    "Home Assistant loads the same config as before."
+)
+_CONFIG_SPLIT_BODY = {
+    "content": {
+        "application/json": {
+            "schema": {
+                "type": "object",
+                "required": ["path", "key"],
+                "properties": {
+                    "path": {"type": "string", "description": "Config-relative path of the file to split."},
+                    "key": {"type": "string", "description": "The top-level key, its label included."},
+                    "to": {
+                        "type": "string",
+                        "description": (
+                            "Config-relative path of the new `*.yaml` file; a missing directory is created. Default: "
+                            "the `target` the listing names, beside the source."
+                        ),
+                    },
+                    "base_sha256": {"type": "string", "description": _BASE_SHA_PARAM_DESC},
+                    "dry_run": _dry_run_field(),
+                },
+            },
+        },
+    },
+    "required": True,
+}
+_CONFIG_SPLIT_SCHEMA = {
+    "type": "object",
+    "required": [
+        "status",
+        "path",
+        "key",
+        "target",
+        "include",
+        "lines",
+        "moved",
+        "lines_before",
+        "lines_after",
+        "loaded",
+        "base_sha256",
+    ],
+    "properties": {
+        "status": {"type": "string", "enum": ["dry_run", "split"]},
+        "path": {"type": "string", "description": "The file split, relative to the config directory."},
+        "key": {"type": "string", "description": "The block's key."},
+        "target": {"type": "string", "description": "The new file, relative to the config directory."},
+        "include": {"type": "string", "description": "The line that stays in the file."},
+        "lines": {
+            "type": "array",
+            "items": {"type": "integer"},
+            "description": "`[first, last]`: the block's 1-based lines in the file as it was, the key's included.",
+        },
+        "moved": {"type": "string", "description": "The new file's text."},
+        "lines_before": {"type": "integer", "description": "Lines in the file before the split."},
+        "lines_after": {"type": "integer", "description": "Lines in the file after it."},
+        "loaded": {
+            "type": "boolean",
+            "description": "True when Home Assistant loads the file, and so the apply runs `check_config`.",
+        },
+        "base_sha256": {"type": "string", "description": "The sha256 of the file this answer was made from."},
+        "validated": {
+            "type": "boolean",
+            "description": "Apply only: true when `check_config` ran before and after and found no new line.",
+        },
+        "backup": {
+            "type": "string",
+            "description": "Apply only: the backup of the file as it was, in `.hactl_backups/` beside it (C-5).",
+        },
+    },
+}
+_CONFIG_BACKUPS_SCHEMA = {
+    "type": "object",
+    "required": ["path", "backups"],
+    "properties": {
+        "path": {"type": "string", "description": "The file, relative to the config directory."},
+        "backups": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["name", "bytes"],
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "`<file>.bak.<UTC time>`, `-02` and up for more in the same second.",
+                    },
+                    "bytes": {"type": "integer"},
+                },
+            },
+        },
+    },
+}
+_BACKUP_RESTORE_DESC = (
+    "Writes the text a backup holds back over its file, through the same guard as `PUT /v1/config/file`: the file "
+    "as it is now is backed up first, `check_config` runs before and after, and a new error or warning line undoes "
+    "it. Dry run by default (C-4), answering the diff. The backup stays. A file that is gone is created again. "
+    "404: a name `GET /v1/config/backups` does not list. 409: the file changed since the preview (`base_sha256`)."
+)
+_BACKUP_RESTORE_BODY = {
+    "content": {
+        "application/json": {
+            "schema": {
+                "type": "object",
+                "required": ["path", "backup"],
+                "properties": {
+                    "path": {"type": "string", "description": "Config-relative path of the file to restore."},
+                    "backup": {"type": "string", "description": "A name `GET /v1/config/backups` lists."},
+                    "base_sha256": {"type": "string", "description": _BASE_SHA_PARAM_DESC},
+                    "dry_run": _dry_run_field(),
+                },
+            },
+        },
+    },
+    "required": True,
+}
+_BACKUP_RESTORE_SCHEMA = {
+    "type": "object",
+    "required": ["status", "path", "backup"],
+    "properties": {
+        "status": {"type": "string", "enum": ["dry_run", "restored"]},
+        "path": {"type": "string", "description": "The file, relative to the config directory."},
+        "backup": {"type": "string", "description": "The backup restored."},
+        "diff": {"type": "string", "description": "Dry run only: the file now against the backup."},
+        "base_sha256": {"type": "string", "description": _BASE_SHA_ANSWER_DESC},
+        "replaced": {
+            "type": "string",
+            "nullable": True,
+            "description": "Apply only: the backup of the file as it was before the restore; null when it was gone.",
+        },
+        "validated": {
+            "type": "boolean",
+            "description": "Apply only: true when `check_config` ran before and after and found no new line.",
+        },
+    },
+}
 _TRASH_EMPTY_BATCH_SCHEMA = {
     "type": "object",
     "required": ["trash_id", "trash", "age_seconds", "files", "bytes"],
@@ -1732,6 +1948,13 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
         "parameters": [
             {"name": "path", "in": "query", "required": True, "schema": {"type": "string"}},
             {"name": "dry_run", "in": "query", "required": False, "schema": {"type": "boolean", "default": True}},
+            {
+                "name": "base_sha256",
+                "in": "query",
+                "required": False,
+                "schema": {"type": "string"},
+                "description": _BASE_SHA_PARAM_DESC,
+            },
         ],
         "requestBody": {
             "content": {"text/plain": {"schema": {"type": "string"}}},
@@ -1820,6 +2043,54 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
             {"name": "dry_run", "in": "query", "required": False, "schema": {"type": "boolean", "default": True}},
         ],
         "response_schema": _CONFIG_BLOCK_RM_SCHEMA,
+    },
+    ("GET", "/v1/config/split"): {
+        "summary": "List a file's top-level blocks and where each could go",
+        "description": _CONFIG_SPLIT_LIST_DESC,
+        "tags": ["config"],
+        "parameters": [
+            {
+                "name": "path",
+                "in": "query",
+                "required": True,
+                "schema": {"type": "string"},
+                "description": "Config-relative path of the YAML file, usually `configuration.yaml`.",
+            },
+        ],
+        "response_schema": _CONFIG_SPLIT_LIST_SCHEMA,
+    },
+    ("POST", "/v1/config/split"): {
+        "summary": "Move one top-level block into a file of its own (dry-run or apply)",
+        "description": _CONFIG_SPLIT_DESC,
+        "tags": ["config"],
+        "requestBody": _CONFIG_SPLIT_BODY,
+        "response_schema": _CONFIG_SPLIT_SCHEMA,
+    },
+    ("GET", "/v1/config/backups"): {
+        "summary": "List the backups of one config file, newest first",
+        "description": (
+            "The copies every write leaves in `.hactl_backups/` beside the file (C-5), newest first; the newest 10 "
+            "are kept. Empty when there is none. The file itself need not exist. Refuses the paths "
+            "`PUT /v1/config/file` refuses."
+        ),
+        "tags": ["config"],
+        "parameters": [
+            {
+                "name": "path",
+                "in": "query",
+                "required": True,
+                "schema": {"type": "string"},
+                "description": "Config-relative path of the file the backups are of.",
+            },
+        ],
+        "response_schema": _CONFIG_BACKUPS_SCHEMA,
+    },
+    ("POST", "/v1/config/backups/restore"): {
+        "summary": "Write a backup back over its file (dry-run or apply)",
+        "description": _BACKUP_RESTORE_DESC,
+        "tags": ["config"],
+        "requestBody": _BACKUP_RESTORE_BODY,
+        "response_schema": _BACKUP_RESTORE_SCHEMA,
     },
     # Related graph
     ("GET", "/v1/related/entity"): {

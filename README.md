@@ -66,6 +66,10 @@ that hold the write lock (INVARIANTS.md C-22).
 | POST | `/v1/config/trash/restore` | Move a trash batch back to its original path (dry-run or apply) | yes |
 | POST | `/v1/config/trash/empty` | Delete trash batches and records older than a threshold (dry-run or apply) | yes |
 | DELETE | `/v1/config/block` | Remove one YAML key or list item from a file (dry-run or apply) | yes |
+| GET | `/v1/config/split` | List a file's top-level blocks and where each could go |  |
+| POST | `/v1/config/split` | Move one top-level block into a file of its own (dry-run or apply) | yes |
+| GET | `/v1/config/backups` | List the backups of one config file, newest first |  |
+| POST | `/v1/config/backups/restore` | Write a backup back over its file (dry-run or apply) | yes |
 | GET | `/v1/related/entity` | Find entities related to an entity from HA config and storage metadata |  |
 | GET | `/v1/ref/scan` | Find every literal reference to a value across the config file graph |  |
 | GET | `/v1/ref/grep` | Search every config file for a substring or pattern (read-only) |  |

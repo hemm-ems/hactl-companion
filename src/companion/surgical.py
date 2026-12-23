@@ -516,6 +516,20 @@ def _plain(node: Any) -> Any:
     return node
 
 
+def plain(node: Any) -> Any:
+    """:func:`_plain`, for another module's proof."""
+    return _plain(node)
+
+
+def ordered(node: Any) -> Any:
+    """A plain tree with each mapping as its list of pairs, so that comparing two compares key order too."""
+    if isinstance(node, dict):
+        return [("k", k, ordered(v)) for k, v in node.items()]
+    if isinstance(node, list):
+        return [ordered(v) for v in node]
+    return node
+
+
 # ---------------------------------------------------------------------------
 # node removal (block-rm)
 # ---------------------------------------------------------------------------

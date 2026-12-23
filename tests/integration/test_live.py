@@ -2289,6 +2289,53 @@ def _ha_lines(ha_url: str, ha_token: str, needle: str) -> list[str]:
     return [line for line in text.splitlines() if needle in line]
 
 
+class TestConfigSplit:
+    """``POST /v1/config/split`` (C-25) against real HA: split, broken split, and the way back."""
+
+    def test_split_and_restore_keep_the_config_valid(
+        self, companion_url: str, auth_headers: dict[str, str], ha_url: str, ha_token: str, _ha_ready: None
+    ) -> None:
+        original = _read_config_file(companion_url, auth_headers, "configuration.yaml")
+        assert original is not None
+        block = (
+            "\nshell_command:   # tools\n  # first\n  hactl_split_a: >-\n    echo a\n\n  hactl_split_b: echo b   # b\n"
+        )
+        wired = original.rstrip("\n") + "\n" + block
+
+        def post(route: str, **body: object) -> requests.Response:
+            return requests.post(f"{companion_url}/v1/config/{route}", json=body, headers=auth_headers, timeout=120)
+
+        try:
+            r = _write_config_file(companion_url, auth_headers, "configuration.yaml", wired)
+            assert r.status_code == 200, r.text
+            dry = post("split", path="configuration.yaml", key="shell_command", to="hactl_split/tools.yaml")
+            assert dry.status_code == 200, dry.text
+            r = post(
+                "split",
+                path="configuration.yaml",
+                key="shell_command",
+                to="hactl_split/tools.yaml",
+                base_sha256=dry.json()["base_sha256"],
+                dry_run=False,
+            )
+            assert r.status_code == 200, r.text
+            assert r.json()["validated"] is True
+            assert _read_config_file(companion_url, auth_headers, "hactl_split/tools.yaml") == (
+                "# first\nhactl_split_a: >-\n  echo a\n\nhactl_split_b: echo b   # b\n"
+            )
+            left = _read_config_file(companion_url, auth_headers, "configuration.yaml")
+            assert left is not None and left.endswith("shell_command: !include hactl_split/tools.yaml # tools\n")
+            assert _ha_check_config(ha_url, ha_token)["result"] == "valid"
+
+            r = post("backups/restore", path="configuration.yaml", backup=r.json()["backup"], dry_run=False)
+            assert r.status_code == 200, r.text
+            assert _read_config_file(companion_url, auth_headers, "configuration.yaml") == wired
+            assert _ha_check_config(ha_url, ha_token)["result"] == "valid"
+        finally:
+            _write_config_file(companion_url, auth_headers, "configuration.yaml", original)
+            _drop("hactl_split")
+
+
 class TestConfigBlockRm:
     """``DELETE /v1/config/block`` (D-11) against real HA: the cut file loads, a breaking cut is restored."""
 

@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import difflib
 import errno
 import logging
 import os
 import re
+from io import StringIO
 from pathlib import Path
+from typing import Any
 
 from aiohttp import web
 
-from companion import atomicio, blockrm, guarded, trash
-from companion.backups import backup_dir, make_backup
+from companion import atomicio, blockrm, guarded, split, surgical, trash
+from companion.backups import backup_dir, list_backups, make_backup
 from companion.config_errors import config_location, parse_config
 from companion.loadgraph import GraphUnreadableError, load_graph
 from companion.params import parse_bool_param
@@ -185,8 +188,6 @@ async def get_config_block(request: web.Request) -> web.Response:
             if isinstance(item, dict):
                 item_id = item.get("id") or item.get("alias")
                 if item_id == block_id:
-                    from io import StringIO
-
                     stream = StringIO()
                     yaml.dump(item, stream)
                     return web.json_response({"path": rel_path, "id": block_id, "content": stream.getvalue()})
@@ -207,7 +208,6 @@ async def get_config_block(request: web.Request) -> web.Response:
                     f"{rel_path} has {len(data)} blocks, 0..{len(data) - 1})"
                 )
             )
-        from io import StringIO
 
         stream = StringIO()
         yaml.dump(data[index], stream)
@@ -215,8 +215,6 @@ async def get_config_block(request: web.Request) -> web.Response:
 
     # Search in dict-type configs
     if isinstance(data, dict) and block_id in data:
-        from io import StringIO
-
         stream = StringIO()
         yaml.dump({block_id: data[block_id]}, stream)
         return web.json_response({"path": rel_path, "id": block_id, "content": stream.getvalue()})
@@ -224,47 +222,69 @@ async def get_config_block(request: web.Request) -> web.Response:
     raise web.HTTPNotFound(text=f"Block not found: {block_id}")
 
 
-async def put_config_file(request: web.Request) -> web.Response:
-    """PUT /v1/config/file?path=...&dry_run=true|false — write a YAML config file."""
-    base = request.app["config_base_path"]
-    rel_path = request.query.get("path", "")
-    dry_run = parse_bool_param(request, "dry_run", default=True)
+#: ``base_sha256`` for a file the caller expects not to be there.
+_NO_FILE = "none"
 
-    target = _resolve_config_path(base, rel_path)
-    new_content = await request.text()
 
-    if not new_content.strip():
-        raise web.HTTPBadRequest(text="Request body must not be empty")
+def _editable(root: Path, target: Path) -> str:
+    """The config-relative name of a file a whole-file write may touch; the refusals of ``DELETE /v1/config/block``."""
+    rel = os.path.relpath(target, root)
+    if reason := blockrm.refusal_reason(rel):
+        raise web.HTTPConflict(text=reason)
+    if not target.name.lower().endswith(blockrm.YAML_SUFFIXES):
+        raise web.HTTPBadRequest(text=f"{rel} is not a YAML file (*.yaml, *.yml)")
+    if target.is_dir():
+        raise web.HTTPConflict(text=f"{rel} is a directory")
+    return rel
 
-    # Validate that the content is valid YAML
-    try:
-        from io import StringIO
 
-        yaml.load(StringIO(new_content))
-    except Exception as exc:
-        raise web.HTTPBadRequest(text=f"Invalid YAML: {exc}") from exc
+def _sha_now(target: Path) -> str:
+    return atomicio.file_digest(target) or _NO_FILE
 
-    # Read existing content for diff
-    old_content = ""
-    if target.is_file():
-        with config_text(config_location(base, target)):
-            old_content = target.read_text(encoding="utf-8")
 
-    if dry_run:
-        diff = difflib.unified_diff(
-            old_content.splitlines(keepends=True),
-            new_content.splitlines(keepends=True),
-            fromfile=f"a/{rel_path}",
-            tofile=f"b/{rel_path}",
+def _require_base(target: Path, rel: str, base_sha256: str | None) -> None:
+    """409 unless the file is still the one the caller's preview was made from (D-34)."""
+    if base_sha256 is not None and base_sha256 != _sha_now(target):
+        raise web.HTTPConflict(text=f"{rel} changed since the preview; nothing was written. Preview it again.")
+
+
+def _diff(rel: str, old: str, new: str) -> str:
+    return "".join(
+        difflib.unified_diff(
+            old.splitlines(keepends=True), new.splitlines(keepends=True), fromfile=f"a/{rel}", tofile=f"b/{rel}"
         )
-        diff_text = "".join(diff)
-        return web.json_response({"status": "dry_run", "diff": diff_text})
+    )
 
+
+def _make_parents(root: Path, target: Path) -> list[Path]:
+    """Create the missing directories above ``target``, outermost first; the ones created."""
+    missing = [d for d in target.parents if d.is_relative_to(root) and not d.exists()]
+    created: list[Path] = []
+    try:
+        for directory in reversed(missing):
+            directory.mkdir()
+            created.append(directory)
+    except OSError:
+        _drop_parents(created)
+        raise
+    return created
+
+
+def _drop_parents(created: list[Path]) -> None:
+    for directory in reversed(created):
+        with contextlib.suppress(OSError):  # not empty any more: somebody else uses it
+            directory.rmdir()
+
+
+async def _write_whole(base: str, target: Path, rel: str, content: str | bytes, change: str) -> dict[str, object]:
+    """Back up, write and validate one whole file; the answer's fields. Every failure leaves the file as it was."""
     # Checked before the write too (C-6, D-9): HA reports an integration's broken config as a warning under
     # "valid" (observed, HA 2026.11.2), so only a before/after comparison sees what this write broke, and a
     # problem that was already there must not block the write that repairs it. A check that cannot run here
     # writes nothing.
+    held = _sha_now(target)
     before = await _report_before("Nothing was written.")
+    _require_base(target, rel, held)
 
     # Back up the existing file (a brand-new file has nothing to back up — this
     # distinction drives the rollback path below).
@@ -273,29 +293,208 @@ async def put_config_file(request: web.Request) -> web.Response:
         backup_name = make_backup(target, base=base)
     except OSError as exc:
         raise web.HTTPInternalServerError(
-            text=f"{rel_path} could not be backed up ({_os_reason(exc)}); nothing was written"
+            text=f"{rel} could not be backed up ({_os_reason(exc)}); nothing was written"
         ) from exc
     existed = backup_name is not None
     backup_path = backup_dir(target) / backup_name if backup_name is not None else None
+    created: list[Path] = []
     try:
-        written = await asyncio.to_thread(atomicio.atomic_write, target, new_content)
+        created = _make_parents(Path(base).resolve(), target)
+        written = await asyncio.to_thread(atomicio.atomic_write, target, content)
     except OSError as exc:
+        _drop_parents(created)
         raise web.HTTPInternalServerError(
-            text=f"{rel_path} could not be written ({_os_reason(exc)}); the file is unchanged"
+            text=f"{rel} could not be written ({_os_reason(exc)}); the file is unchanged"
         ) from exc
 
     def undo() -> str:
         _rollback(target, backup_path, existed, written=written)
+        _drop_parents(created)
         return _rollback_note(existed)
 
     # A check that cannot run after the write undoes it, as before #165: a slow or failing validator must
     # never silently un-gate the write.
-    validated = await _validate_change(before, change=f"writing {rel_path}", undo=undo)
-
-    response: dict[str, object] = {"status": "applied", "validated": validated}
+    fields: dict[str, object] = {"validated": await _validate_change(before, change=change, undo=undo)}
     if backup_name is not None:
-        response["backup"] = backup_name
-    return web.json_response(response)
+        fields["backup"] = backup_name
+    return fields
+
+
+async def put_config_file(request: web.Request) -> web.Response:
+    """PUT /v1/config/file?path=...&dry_run=true|false&base_sha256=... — write a YAML config file."""
+    base = request.app["config_base_path"]
+    rel_path = request.query.get("path", "")
+    dry_run = parse_bool_param(request, "dry_run", default=True)
+
+    target = _resolve_config_path(base, rel_path)
+    rel = _editable(Path(base).resolve(), target)
+    new_content = await request.text()
+
+    if not new_content.strip():
+        raise web.HTTPBadRequest(text="Request body must not be empty")
+
+    # Validate that the content is valid YAML
+    try:
+        yaml.load(StringIO(new_content))
+    except Exception as exc:
+        raise web.HTTPBadRequest(text=f"Invalid YAML: {exc}") from exc
+
+    _require_base(target, rel, request.query.get("base_sha256"))
+    if dry_run:
+        old_content = surgical.read_source(base, target) if target.is_file() else ""
+        return web.json_response(
+            {
+                "status": "dry_run",
+                "diff": _diff(rel_path, old_content, new_content),
+                "base_sha256": _sha_now(target),
+            }
+        )
+    fields = await _write_whole(base, target, rel, new_content, f"writing {rel_path}")
+    return web.json_response({"status": "applied", **fields})
+
+
+def _body_fields(body: object, required: set[str], optional: set[str]) -> dict[str, Any]:
+    """The JSON body as strictly typed fields: non-empty strings, and ``dry_run`` a boolean; a 400 otherwise."""
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="Request body must be a JSON object")
+    if unknown := sorted(set(body) - required - optional - {"dry_run"}):
+        raise web.HTTPBadRequest(text=f"Unknown field(s): {', '.join(map(str, unknown))}")
+    for name in sorted(required | (optional & set(body))):
+        if not isinstance(body.get(name), str) or not body[name].strip():
+            raise web.HTTPBadRequest(text=f"'{name}' must be a non-empty string")
+    if not isinstance(body.get("dry_run", True), bool):
+        raise web.HTTPBadRequest(text="'dry_run' must be a JSON boolean")
+    return body
+
+
+async def _json_body(request: web.Request, required: set[str], optional: set[str]) -> dict[str, Any]:
+    try:
+        body = await request.json()
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text="Request body must be valid JSON") from exc
+    return _body_fields(body, required, optional)
+
+
+async def get_config_backups(request: web.Request) -> web.Response:
+    """GET /v1/config/backups?path=... — the backups of one file, newest first (D-34)."""
+    base = request.app["config_base_path"]
+    target = _resolve_config_path(base, request.query.get("path", ""))
+    rel = _editable(Path(base).resolve(), target)
+    found = await asyncio.to_thread(list_backups, target, base=base)
+    return web.json_response({"path": rel, "backups": [{"name": name, "bytes": size} for name, size in found]})
+
+
+async def post_config_backups_restore(request: web.Request) -> web.Response:
+    """POST /v1/config/backups/restore {path, backup, base_sha256, dry_run} — write a backup back (D-34)."""
+    base = request.app["config_base_path"]
+    body = await _json_body(request, {"path", "backup"}, {"base_sha256"})
+    target = _resolve_config_path(base, body["path"])
+    rel = _editable(Path(base).resolve(), target)
+    name = body["backup"]
+    # Only a name the listing prints: the caller's string never becomes a path of its own.
+    if name not in [known for known, _size in await asyncio.to_thread(list_backups, target, base=base)]:
+        raise web.HTTPNotFound(text=f"{rel} has no backup {name}")
+    stored = backup_dir(target) / name
+    _require_base(target, rel, body.get("base_sha256"))
+    content = surgical.read_source(base, stored)
+    if body.get("dry_run", True):
+        current = surgical.read_source(base, target) if target.is_file() else ""
+        answer = {"path": rel, "backup": name, "diff": _diff(rel, current, content), "base_sha256": _sha_now(target)}
+        return web.json_response({"status": "dry_run", **answer})
+    fields = await _write_whole(base, target, rel, content, f"restoring {name}")
+    # `backup` is the one restored; the file as it was before the restore is kept too.
+    replaced = fields.pop("backup", None)
+    return web.json_response({"status": "restored", "path": rel, "backup": name, "replaced": replaced, **fields})
+
+
+def _split_refusal(exc: blockrm.BlockRefusedError) -> web.HTTPException:
+    return _refusal(trash.RefusedError(exc.reason, status=exc.status))
+
+
+async def get_config_split(request: web.Request) -> web.Response:
+    """GET /v1/config/split?path=... — a file's top-level blocks and where each could go (D-33)."""
+    base = request.app["config_base_path"]
+    source = _resolve_config_path(base, request.query.get("path", ""))
+    try:
+        return web.json_response(await asyncio.to_thread(split.listing, Path(base).resolve(), source))
+    except blockrm.BlockRefusedError as exc:
+        raise _split_refusal(exc) from exc
+
+
+async def post_config_split(request: web.Request) -> web.Response:
+    """POST /v1/config/split {path, key, to, dry_run} — move one top-level block into its own file (D-33)."""
+    base = request.app["config_base_path"]
+    root = Path(base).resolve()
+    body = await _json_body(request, {"path", "key"}, {"to", "base_sha256"})
+    source = _resolve_config_path(base, body["path"])
+    target = _resolve_config_path(base, body["to"]) if "to" in body else None
+    _require_base(source, os.path.relpath(source, root), body.get("base_sha256"))
+    try:
+        plan = await asyncio.to_thread(split.plan, root, source, body["key"], target)
+    except blockrm.BlockRefusedError as exc:
+        raise _split_refusal(exc) from exc
+    except GraphUnreadableError as exc:
+        raise web.HTTPConflict(text=exc.reason) from exc
+    answer: dict[str, object] = {
+        "path": plan.rel,
+        "key": plan.key,
+        "target": plan.target_rel,
+        "include": plan.include,
+        "lines": list(plan.lines),
+        "moved": plan.content,
+        "lines_before": plan.before.count("\n"),
+        "lines_after": plan.after.count("\n"),
+        "loaded": plan.loaded,
+        "base_sha256": atomicio.digest(plan.before.encode("utf-8")),
+    }
+    if body.get("dry_run", True):
+        return web.json_response({"status": "dry_run", **answer})
+    fields = await _apply_split(base, plan)
+    return web.json_response({"status": "split", **answer, **fields})
+
+
+async def _apply_split(base: str, plan: split.SplitPlan) -> dict[str, object]:
+    """Both files or neither: the new one first, since nothing loads it until the old one names it."""
+    before = await _report_before("Nothing was written.") if plan.loaded else None
+    _require_base(plan.source, plan.rel, atomicio.digest(plan.before.encode("utf-8")))
+    try:
+        backup_name = make_backup(plan.source, base=base)
+    except OSError as exc:
+        raise web.HTTPInternalServerError(
+            text=f"{plan.rel} could not be backed up ({_os_reason(exc)}); nothing was written"
+        ) from exc
+    if backup_name is None:
+        raise web.HTTPConflict(text=f"{plan.rel} is gone; nothing was written")
+    backup_path = backup_dir(plan.source) / backup_name
+
+    created: list[Path] = []
+    moved: str | None = None
+
+    def drop_target() -> None:
+        if moved is not None:
+            _rollback(plan.target, None, False, written=moved)
+        _drop_parents(created)
+
+    try:
+        created = _make_parents(plan.root, plan.target)
+        if os.path.lexists(plan.target):
+            raise web.HTTPConflict(text=f"{plan.target_rel} was created meanwhile; nothing was written")
+        moved = await asyncio.to_thread(atomicio.atomic_write, plan.target, plan.content)
+        written = await asyncio.to_thread(atomicio.atomic_write, plan.source, plan.after)
+    except OSError as exc:
+        drop_target()
+        raise web.HTTPInternalServerError(
+            text=f"{plan.key} could not be moved ({_os_reason(exc)}); {plan.rel} is unchanged"
+        ) from exc
+
+    def undo() -> str:
+        # The old file first: once it no longer names the new one, that one can go.
+        _rollback(plan.source, backup_path, True, written=written)
+        drop_target()
+        return f"{plan.rel} restored, {plan.target_rel} removed."
+
+    validated = await _validate_change(before, change=f"moving {plan.key} to {plan.target_rel}", undo=undo)
+    return {"validated": validated, "backup": backup_name}
 
 
 def _rollback_note(existed: bool) -> str:
@@ -663,4 +862,8 @@ routes: list[RouteDef] = [
     RouteDef("POST", "/v1/config/trash/restore", post_config_trash_restore),
     RouteDef("POST", "/v1/config/trash/empty", post_config_trash_empty),
     RouteDef("DELETE", "/v1/config/block", delete_config_block),
+    RouteDef("GET", "/v1/config/split", get_config_split),
+    RouteDef("POST", "/v1/config/split", post_config_split),
+    RouteDef("GET", "/v1/config/backups", get_config_backups),
+    RouteDef("POST", "/v1/config/backups/restore", post_config_backups_restore),
 ]

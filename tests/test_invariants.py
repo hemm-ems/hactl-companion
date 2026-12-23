@@ -240,7 +240,38 @@ def _seed_block_target(config_dir: Path) -> None:
     )
 
 
+_BACKUP_NAME = "automations.yaml.bak.20260101T000000"
+
+
+def _seed_backup(config_dir: Path) -> None:
+    """An older automations.yaml among the backups, for the restore probe."""
+    directory = config_dir / BACKUP_DIRNAME
+    directory.mkdir()
+    (directory / _BACKUP_NAME).write_text("- id: automation.older\n  alias: Older\n", encoding="utf-8")
+
+
 FILE_WRITES: dict[tuple[str, str], dict[str, Any]] = {
+    ("POST", "/v1/config/split"): {
+        # C-25: one block's bytes move to a new file; C-14 bounds what the old file loses.
+        "surgical": "configuration.yaml",
+        "url": "/v1/config/split",
+        "json": {"path": "configuration.yaml", "key": "shell_command"},
+        "gated": True,
+        "seed": _seed_block_target,
+        "apply": {"json": {"path": "configuration.yaml", "key": "shell_command", "dry_run": False}},
+        "no_wiring_reason": "writes the include and the file it names together; the pair is proven to load the same",
+        "check_config": True,
+    },
+    ("POST", "/v1/config/backups/restore"): {
+        "whole_file_reason": "writes back the whole file a backup holds",
+        "url": "/v1/config/backups/restore",
+        "json": {"path": "automations.yaml", "backup": _BACKUP_NAME},
+        "gated": True,
+        "seed": _seed_backup,
+        "apply": {"json": {"path": "automations.yaml", "backup": _BACKUP_NAME, "dry_run": False}},
+        "no_wiring_reason": "puts back text the file held; HA check_config validates the result (C-6)",
+        "check_config": True,
+    },
     ("DELETE", "/v1/config/file"): {
         # C-18: the path moves whole into the trash, so C-5's backup IS the trash copy.
         "removes_path": "notebooks",
