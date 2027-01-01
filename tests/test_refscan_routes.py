@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from aiohttp.test_utils import TestClient
+
+from companion import loadgraph
 
 
 async def test_ref_scan_returns_hits(client: TestClient, auth_headers: dict[str, str], config_dir: Path) -> None:
@@ -118,9 +121,74 @@ async def test_ref_replace_dry_run_reports_but_writes_nothing(
     data = await resp.json()
     assert data["status"] == "dry_run"
     assert data["changes"] == [
-        {"location": "configuration.yaml", "path": "sensor.value", "before": "sensor.gone", "after": "sensor.new"}
+        {
+            "location": "configuration.yaml",
+            "path": "sensor.value",
+            "before": "sensor.gone",
+            "after": "sensor.new",
+            "include_chains": [[{"file": "configuration.yaml"}]],
+        }
     ]
     assert cfg.read_text(encoding="utf-8") == original
+
+
+async def test_ref_replace_reports_both_entries_through_a_shared_include(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path
+) -> None:
+    (config_dir / "configuration.yaml").write_text("automation: !include automations.yaml\n")
+    (config_dir / "automations.yaml").write_text(
+        "- id: prod_heating\n  trigger: !include common/trigger.yaml\n"
+        "- id: '002'\n  trigger: !include common/trigger.yaml\n"
+    )
+    common = config_dir / "common"
+    common.mkdir()
+    (common / "trigger.yaml").write_text("entity_id: !include sensors.yaml\n")
+    leaf = common / "sensors.yaml"
+    leaf.write_text("- sensor.gone\n")
+
+    for dry_run in (True, False):
+        resp = await client.post(
+            "/v1/ref/replace",
+            json={"old": "sensor.gone", "new": "sensor.new", "dry_run": dry_run, "sources": "config"},
+            headers=auth_headers,
+        )
+        assert resp.status == 200
+        body = await resp.json()
+        assert body["changes"] == [
+            {
+                "location": "common/sensors.yaml",
+                "path": "[0]",
+                "before": "sensor.gone",
+                "after": "sensor.new",
+                "include_chains": [
+                    [
+                        {"file": "configuration.yaml", "path": "automation"},
+                        {"file": "automations.yaml", "entry_id": entry, "path": "trigger"},
+                        {"file": "common/trigger.yaml", "path": "entity_id"},
+                        {"file": "common/sensors.yaml"},
+                    ]
+                    for entry in ("prod_heating", "002")
+                ],
+            }
+        ]
+        assert body["searched"][0]["files"] == 4
+        assert leaf.read_text() == ("- sensor.gone\n" if dry_run else "- sensor.new\n")
+
+
+async def test_ref_replace_refuses_too_many_mounts_before_writing(
+    client: TestClient, auth_headers: dict[str, str], config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(loadgraph, "MAX_MOUNTS", 2)
+    root = config_dir / "configuration.yaml"
+    original = "value: sensor.gone\na: !include common.yaml\nb: !include common.yaml\n"
+    root.write_text(original)
+    (config_dir / "common.yaml").write_text("value: sensor.gone\n")
+    resp = await client.post(
+        "/v1/ref/replace", json={"old": "sensor.gone", "new": "sensor.new", "dry_run": False}, headers=auth_headers
+    )
+    assert resp.status == 409
+    assert root.read_text() == original
+    assert not (config_dir / ".hactl_backups").exists()
 
 
 async def test_ref_replace_apply_rewrites_file(
@@ -162,6 +230,7 @@ async def test_ref_replace_rewrites_token_embedded_in_jinja_template(
         {
             "location": "configuration.yaml",
             "path": "sensor.value_template",
+            "include_chains": [[{"file": "configuration.yaml"}]],
             "before": "sensor.zisterne_liter",
             "after": "sensor.zisterne_neu",
         }

@@ -178,6 +178,14 @@ def load_graph(base: str | Path) -> LoadGraph:
 MAX_MOUNTS = 20_000
 
 
+def check_mount_count(count: int) -> None:
+    """Bound walks that visit shared files once per include chain."""
+    if count > MAX_MOUNTS:
+        raise GraphUnreadableError(
+            f"the include graph mounts more than {MAX_MOUNTS:,} files; it is not walked, so nothing is changed"
+        )
+
+
 @dataclass(frozen=True)
 class Mount:
     """One place Home Assistant loads a file: its content sits at ``prefix`` in the merged config.
@@ -216,10 +224,7 @@ def load_mounts(base: str | Path) -> tuple[list[Mount], dict[str, Any]]:
 
     def count(visit: Visit) -> None:
         mounts.append(Mount(visit.real, visit.prefix, visit.via))
-        if len(mounts) > MAX_MOUNTS:
-            raise GraphUnreadableError(
-                f"the include graph mounts more than {MAX_MOUNTS:,} files; it is not walked, so nothing is changed"
-            )
+        check_mount_count(len(mounts))
 
     for _visit, _tree in walk(root, parse, once=False, on_visit=count):
         pass

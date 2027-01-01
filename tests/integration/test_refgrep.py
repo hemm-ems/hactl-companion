@@ -270,6 +270,9 @@ class TestRefGrepLive:
                 "path": "[0].triggers[0].entity_id[0]",
                 "before": "sensor.grepprobe_wp_vl",
                 "after": "sensor.grepprobe_wp_new",
+                "include_chains": [
+                    [{"file": "configuration.yaml", "path": "automation"}, {"file": "automations.yaml"}]
+                ],
             }
         ]
         # No prefilter on the write path: it walks exactly what ref grep walks.

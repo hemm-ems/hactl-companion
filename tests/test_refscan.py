@@ -25,8 +25,11 @@ def test_scan_finds_literal_in_top_level_file(tmp_path: Path) -> None:
     assert hits == [ScanHit("configuration.yaml", "sensor.value", "sensor.gone")]
 
 
-def _change(location: str, path: str, before: str, after: str) -> dict[str, str]:
-    return {"location": location, "path": path, "before": before, "after": after}
+def _change(location: str, path: str, before: str, after: str, *, via: str | None = None) -> dict[str, object]:
+    chain = [{"file": location}]
+    if via is not None:
+        chain.insert(0, {"file": "configuration.yaml", "path": via})
+    return {"location": location, "path": path, "before": before, "after": after, "include_chains": [chain]}
 
 
 def test_replace_dry_run_reports_but_writes_nothing(tmp_path: Path) -> None:
@@ -55,7 +58,9 @@ def test_replace_rewrites_only_the_owning_file(tmp_path: Path) -> None:
     changes = replace_yaml_literal(tmp_path, "binary_sensor.gone", "binary_sensor.new", dry_run=False)
 
     assert changes == [
-        _change("automations.yaml", "[0].trigger[0].entity_id", "binary_sensor.gone", "binary_sensor.new")
+        _change(
+            "automations.yaml", "[0].trigger[0].entity_id", "binary_sensor.gone", "binary_sensor.new", via="automation"
+        )
     ]
     autos_text = autos.read_text(encoding="utf-8")
     assert "binary_sensor.new" in autos_text

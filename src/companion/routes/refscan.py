@@ -22,6 +22,7 @@ from typing import Any
 
 from aiohttp import web
 
+from companion.loadgraph import GraphUnreadableError
 from companion.mentions import check_ids
 from companion.refscan import (
     EntityRef,
@@ -193,6 +194,8 @@ async def post_ref_replace(request: web.Request) -> web.Response:
             )
         except ReplaceWriteError as exc:
             raise web.HTTPInternalServerError(text=exc.reason) from exc
+        except GraphUnreadableError as exc:
+            raise web.HTTPConflict(text=exc.reason) from exc
     unwritable = unwritable_records(scan_extra_sources(base, old, sources, skipped=skipped, searched=searched), new)
     return web.json_response(
         {

@@ -165,6 +165,12 @@ def _seed_ref_target(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (config_dir / "configuration.yaml").write_text("sensor:\n  value: sensor.gone\n", encoding="utf-8")
 
 
+def _seed_ref_chain(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (config_dir / "configuration.yaml").write_text("automation: !include automations.yaml\n")
+    (config_dir / "automations.yaml").write_text("- id: heating\n  trigger: !include trigger.yaml\n")
+    (config_dir / "trigger.yaml").write_text("entity_id: sensor.gone\n")
+
+
 #: What the ``skipped`` probes below expect back, spelled once. Every ref route
 #: walks the same graph, so a route that reported a different location or reason
 #: for the same broken config would be disagreeing with its siblings.
@@ -734,6 +740,12 @@ RESPONSE_PROBES: dict[tuple[str, str], tuple[Probe, ...]] = {
     ("POST", "/v1/ref/replace"): (
         Probe(
             "/v1/ref/replace",
+            label="include-chain",
+            setup=_seed_ref_chain,
+            json_body={"old": "sensor.gone", "new": "sensor.new", "dry_run": True},
+        ),
+        Probe(
+            "/v1/ref/replace",
             setup=_seed_ref_target,
             json_body={"old": "sensor.gone", "new": "sensor.new", "dry_run": True},
         ),
@@ -757,6 +769,7 @@ RESPONSE_PROBES: dict[tuple[str, str], tuple[Probe, ...]] = {
                         "path": "sensor.value",
                         "before": "sensor.gone",
                         "after": "sensor.new",
+                        "include_chains": [[{"file": "configuration.yaml"}]],
                         "reformatted": True,
                     }
                 ]

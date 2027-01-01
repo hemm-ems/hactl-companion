@@ -544,8 +544,9 @@ _AC7_SCAN_BYTES = (
 )
 _AC7_REPLACE_BYTES = (
     b'{"status": "dry_run", "changes": [{"location": "configuration.yaml", "path": "sensor.tpl", '
-    b'"before": "sensor.gone", "after": "sensor.new"}, {"location": "configuration.yaml", "path": '
-    b'"sensor.value", "before": "sensor.gone", "after": "sensor.new"}]}'
+    b'"before": "sensor.gone", "after": "sensor.new", "include_chains": [[{"file": "configuration.yaml"}]]}, '
+    b'{"location": "configuration.yaml", "path": "sensor.value", "before": "sensor.gone", "after": "sensor.new", '
+    b'"include_chains": [[{"file": "configuration.yaml"}]]}]}'
 )
 
 
