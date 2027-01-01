@@ -2181,6 +2181,7 @@ paths:
                       - path
                       - before
                       - after
+                      - include_chains
                       properties:
                         location:
                           type: string
@@ -2190,6 +2191,31 @@ paths:
                           type: string
                         after:
                           type: string
+                        include_chains:
+                          type: array
+                          minItems: 1
+                          description: "Every include chain from configuration.yaml
+                            to this change, in walk order. Each hop names a config-relative
+                            file and the path of its include. Where the include belongs
+                            to an entry (automation id, script key or template unique_id),
+                            entry_id names it and path is relative to that entry.
+                            The final hop names only the changed file: the change's
+                            own path locates the scalar there. A change in configuration.yaml
+                            has one chain of one hop."
+                          items:
+                            type: array
+                            minItems: 1
+                            items:
+                              type: object
+                              required:
+                              - file
+                              properties:
+                                file:
+                                  type: string
+                                entry_id:
+                                  type: string
+                                path:
+                                  type: string
                         reformatted:
                           type: boolean
                           description: True when the file this change lives in 
@@ -2347,12 +2373,14 @@ paths:
       description: "Every whole-token occurrence of `old` is rewritten to `new` in
         the file it lives in, across the `!include` graph. Only the bytes of each
         matching scalar change: its quotes, block style, escapes and every other line
-        of the file stay exactly as they were. The rewritten file is re-parsed and
-        compared against the intended result before it is written; where they disagree
-        the file is re-serialized whole instead, and each of its changes carries `reformatted:
-        true`. `sources` widens the search, never the write: `old` found in an ESPHome
-        node or a config entry's options is listed in `unwritable` and left as it
-        is (C-19)."
+        of the file stay exactly as they were. `include_chains` lists all paths to
+        each changed file in both modes. A shared file is rewritten once. If the include
+        graph exceeds 20,000 mounts, the request fails with 409 before any write.
+        The rewritten file is re-parsed and compared against the intended result before
+        it is written; where they disagree the file is re-serialized whole instead,
+        and each of its changes carries `reformatted: true`. `sources` widens the
+        search, never the write: `old` found in an ESPHome node or a config entry's
+        options is listed in `unwritable` and left as it is (C-19)."
       requestBody:
         content:
           application/json:

@@ -174,7 +174,14 @@ def test_a_token_split_by_an_escaped_line_continuation_falls_back_rather_than_co
     changes = replace_yaml_literal(tmp_path, OLD, NEW, dry_run=False)
 
     expected = [
-        {"location": "configuration.yaml", "path": "sensor.value", "before": OLD, "after": NEW, "reformatted": True}
+        {
+            "location": "configuration.yaml",
+            "path": "sensor.value",
+            "before": OLD,
+            "after": NEW,
+            "include_chains": [[{"file": "configuration.yaml"}]],
+            "reformatted": True,
+        }
     ]
     assert preview == expected, "the dry run must predict the fallback the apply takes"
     assert changes == expected
@@ -309,7 +316,15 @@ def test_a_dry_run_writes_nothing_and_reports_the_splice(tmp_path: Path) -> None
 
     changes = replace_yaml_literal(tmp_path, OLD, NEW, dry_run=True)
 
-    assert changes == [{"location": "configuration.yaml", "path": "sensor.value", "before": OLD, "after": NEW}]
+    assert changes == [
+        {
+            "location": "configuration.yaml",
+            "path": "sensor.value",
+            "before": OLD,
+            "after": NEW,
+            "include_chains": [[{"file": "configuration.yaml"}]],
+        }
+    ]
     assert _read(cfg) == f"sensor:\n    value: {OLD}\n"
     assert not (tmp_path / ".hactl_backups").exists()
 

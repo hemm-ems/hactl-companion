@@ -274,7 +274,8 @@ async def test_replace_response_is_unchanged_when_nothing_was_skipped(
     assert resp.status == 200
     assert await resp.text() == (
         '{"status": "dry_run", "changes": [{"location": "configuration.yaml", '
-        '"path": "sensor.value", "before": "sensor.gone", "after": "sensor.new"}]}'
+        '"path": "sensor.value", "before": "sensor.gone", "after": "sensor.new", '
+        '"include_chains": [[{"file": "configuration.yaml"}]]}]}'
     )
 
 

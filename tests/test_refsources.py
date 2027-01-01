@@ -148,7 +148,13 @@ async def test_omitted_sources_is_the_old_response_byte_for_byte(
     assert replace == {
         "status": "dry_run",
         "changes": [
-            {"location": "configuration.yaml", "path": "sensor.value", "before": "sensor.gone", "after": "sensor.new"}
+            {
+                "location": "configuration.yaml",
+                "path": "sensor.value",
+                "before": "sensor.gone",
+                "after": "sensor.new",
+                "include_chains": [[{"file": "configuration.yaml"}]],
+            }
         ],
     }
 
@@ -555,7 +561,13 @@ async def test_replace_reports_esphome_and_entries_as_unwritable_and_writes_neit
     changed = {name for name in before if before[name] != after.get(name)}
     assert changed == (set() if dry_run else {"configuration.yaml"})
     assert body["changes"] == [
-        {"location": "configuration.yaml", "path": "sensor.value", "before": "sensor.gone", "after": "sensor.new"}
+        {
+            "location": "configuration.yaml",
+            "path": "sensor.value",
+            "before": "sensor.gone",
+            "after": "sensor.new",
+            "include_chains": [[{"file": "configuration.yaml"}]],
+        }
     ]
     assert body["unwritable"] == [
         {

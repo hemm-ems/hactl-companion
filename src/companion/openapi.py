@@ -1219,6 +1219,30 @@ _REF_REFORMATTED_DESC = (
     "matching scalars rewritten in place, so formatting elsewhere in that file may have changed. "
     "In a dry run, says whether applying would do so. Absent otherwise."
 )
+_REF_INCLUDE_CHAINS = {
+    "type": "array",
+    "minItems": 1,
+    "description": (
+        "Every include chain from configuration.yaml to this change, in walk order. Each hop names "
+        "a config-relative file and the path of its include. Where the include belongs to an entry "
+        "(automation id, script key or template unique_id), entry_id names it and path is relative "
+        "to that entry. The final hop names only the changed file: the change's own path locates "
+        "the scalar there. A change in configuration.yaml has one chain of one hop."
+    ),
+    "items": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+            "type": "object",
+            "required": ["file"],
+            "properties": {
+                "file": {"type": "string"},
+                "entry_id": {"type": "string"},
+                "path": {"type": "string"},
+            },
+        },
+    },
+}
 _REF_REPLACE_SCHEMA = {
     "type": "object",
     "required": ["status", "changes"],
@@ -1228,12 +1252,13 @@ _REF_REPLACE_SCHEMA = {
             "type": "array",
             "items": {
                 "type": "object",
-                "required": ["location", "path", "before", "after"],
+                "required": ["location", "path", "before", "after", "include_chains"],
                 "properties": {
                     "location": {"type": "string"},
                     "path": {"type": "string"},
                     "before": {"type": "string"},
                     "after": {"type": "string"},
+                    "include_chains": _REF_INCLUDE_CHAINS,
                     "reformatted": {"type": "boolean", "description": _REF_REFORMATTED_DESC},
                 },
             },
@@ -2168,7 +2193,10 @@ ENDPOINT_META: dict[tuple[str, str], dict[str, object]] = {
         "description": (
             "Every whole-token occurrence of `old` is rewritten to `new` in the file it lives in, across "
             "the `!include` graph. Only the bytes of each matching scalar change: its quotes, block style, "
-            "escapes and every other line of the file stay exactly as they were. The rewritten file is "
+            "escapes and every other line of the file stay exactly as they were. `include_chains` lists "
+            "all paths to each changed file in both modes. A shared file is rewritten once. If the "
+            "include graph exceeds 20,000 mounts, the request fails with 409 before any write. "
+            "The rewritten file is "
             "re-parsed and compared against the intended result before it is written; where they disagree "
             "the file is re-serialized whole instead, and each of its changes carries `reformatted: true`. "
             "`sources` widens the search, never the write: `old` found in an ESPHome node or a config entry's "

@@ -1028,6 +1028,11 @@ loader for the load graph, since HA refuses a tagged merge key; the
 merge-tolerant one for search) and the observer (what a skipped or followed
 include records).
 
+`ref replace` records every mount for `changes[].include_chains` before it
+edits an entry id. The paths to a shared file can differ even when its bytes
+are read, counted, backed up and rewritten once. The mount limit applies
+before any write, on dry runs and on apply.
+
 - Enforced by: `tests/test_includes.py` (every reader against one fixture with
   every tag, a symlinked includer, a directory symlink with `..` one and two
   levels up, hidden files and directories, a `.yml` member, a target outside

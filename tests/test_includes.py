@@ -26,7 +26,7 @@ import pytest
 
 from companion.includes import TAG_RULES, entry_kind
 from companion.loadgraph import load_graph, load_mounts
-from companion.refscan import SkipLog, iter_config_trees
+from companion.refscan import SkipLog, iter_config_trees, replace_yaml_literal
 from companion.wiring import readable_domain_files
 from companion.yaml_resolver import CircularIncludeError, YamlResolver
 
@@ -135,6 +135,58 @@ def test_ref_scan_walks_what_home_assistant_loads(config: Path) -> None:
         ("outside.yaml", "unreadable"),
         ("groups/secrets.yaml", "unreadable"),
     }
+
+
+def test_replace_chains_follow_all_directory_tags_and_the_lexical_includer(config: Path) -> None:
+    _write(config, "scripts/a.yaml", "s_a:\n  sequence: !include ../shared.yaml\n")
+    _write(config, "templates/t.yaml", "- sensor:\n    - unique_id: room\n      state: !include ../shared.yaml\n")
+    _write(config, "groups/g.yaml", "entities: !include ../shared.yaml\n")
+    _write(config, "sensors/s1.yaml", "items: !include ../shared.yaml\n")
+    _write(config, "shared.yaml", "- sensor.gone\n")
+    _write(config, "link/leaf.yaml", "value: sensor.gone\n")
+    _write(config, "real/leaf.yaml", "value: sensor.gone\n")
+    _write(config, "groups/secrets.yaml", "value: sensor.gone\n")
+
+    changes = replace_yaml_literal(config, "sensor.gone", "sensor.new", dry_run=True)
+    assert len(changes) == 2
+    chains = {change["location"]: change["include_chains"] for change in changes}
+    assert chains["link/leaf.yaml"] == [
+        [
+            {"file": "configuration.yaml", "path": "linked"},
+            {"file": "real/list.yaml", "path": "[0]"},
+            {"file": "link/leaf.yaml"},
+        ]
+    ]
+    assert chains["shared.yaml"] == [
+        [{"file": "configuration.yaml", "path": domain}, hop, {"file": "shared.yaml"}]
+        for domain, hop in [
+            ("script", {"file": "scripts/a.yaml", "entry_id": "s_a", "path": "sequence"}),
+            ("sensor", {"file": "sensors/s1.yaml", "path": "items"}),
+            ("group", {"file": "groups/g.yaml", "path": "entities"}),
+            ("template", {"file": "templates/t.yaml", "entry_id": "room", "path": "state"}),
+        ]
+    ]
+
+
+def test_replace_chains_use_the_original_entry_id_and_keep_unowned_paths(config: Path) -> None:
+    _write(
+        config,
+        "configuration.yaml",
+        "homeassistant:\n  packages: !include_dir_named packages\n"
+        "script: !include_dir_named named\n"
+        "variables:\n  script:\n    decoy: !include shared.yaml\n",
+    )
+    _write(config, "packages/heat.yaml", "automation home: !include_dir_list ../heating\n")
+    _write(config, "heating/a.yaml", "id: sensor.gone\ntrigger: !include ../shared.yaml\n")
+    _write(config, "named/demo.yaml", "sequence: !include ../shared.yaml\n")
+    _write(config, "shared.yaml", "- sensor.gone\n")
+    changes = replace_yaml_literal(config, "sensor.gone", "sensor.new", dry_run=True)
+    shared = next(c for c in changes if c["location"] == "shared.yaml")
+    assert [chain[-2] for chain in shared["include_chains"]] == [
+        {"file": "configuration.yaml", "path": "variables.script.decoy"},
+        {"file": "named/demo.yaml", "entry_id": "demo", "path": "sequence"},
+        {"file": "heating/a.yaml", "entry_id": "sensor.gone", "path": "trigger"},
+    ]
 
 
 def test_the_load_graph_records_what_home_assistant_loads(config: Path) -> None:

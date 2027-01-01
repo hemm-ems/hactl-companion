@@ -38,7 +38,8 @@ from ruamel.yaml.scalarstring import ScalarString
 
 from companion.atomicio import os_reason
 from companion.backups import make_backup
-from companion.includes import UNREAD, Visit, WalkObserver, walk
+from companion.includes import UNREAD, Hop, Visit, WalkObserver, walk
+from companion.loadgraph import check_mount_count
 from companion.mentions import skip_mentions
 from companion.surgical import splice_leaves, write_fields
 from companion.yaml_resolver import (
@@ -316,6 +317,7 @@ def iter_config_trees(
     skipped: SkipLog | None = None,
     on_read: Callable[[str], None] | None = None,
     on_edge: EdgeHook | None = None,
+    mounts: list[Visit] | None = None,
 ) -> Iterator[tuple[str, Path, Any]]:
     """Yield ``(location, absolute path, parsed tree)`` for every reachable config file.
 
@@ -356,6 +358,9 @@ def iter_config_trees(
     ``on_read`` is called with the location of every file the walk read, the
     prefiltered ones included, so a caller can say how many files its answer
     covers (``searched``).
+
+    With ``mounts``, collect every way in, but still read and yield a physical
+    file once. The walk caches parsed trees and cuts cycles in this mode.
     """
     base_path = Path(base).resolve()
     resolver = YamlResolver(base_path)
@@ -374,8 +379,18 @@ def iter_config_trees(
             on_read(location)
         return data
 
+    def count(visit: Visit) -> None:
+        if mounts is not None:
+            mounts.append(visit)
+            check_mount_count(len(mounts))
+
     observer = _SkipObserver(base_path, skipped, on_edge)
-    for visit, data in walk(base_path, parse, entry=entry_file, observer=observer):
+    seen: set[str] = set()
+    for visit, data in walk(base_path, parse, entry=entry_file, observer=observer, once=mounts is None, on_visit=count):
+        if mounts is not None:
+            if visit.real in seen:
+                continue
+            seen.add(visit.real)
         abs_path = Path(visit.real)
         yield _rel_to(abs_path, base_path), abs_path, data
 
@@ -529,6 +544,53 @@ def entity_leaves(node: Any, path: tuple[Any, ...] = ()) -> list[tuple[list[Any]
     return leaves
 
 
+def _include_site(tree: Any, prefix: tuple[Any, ...], path: tuple[Any, ...]) -> dict[str, str]:
+    """Name the entry containing an include, keeping a file-relative path if it has no id."""
+    full = prefix + path
+    # A package has the same domain keys as configuration.yaml. A key in
+    # arbitrary user data (e.g. variables.script) does not identify an entry.
+    start = 3 if full[:2] == ("homeassistant", "packages") else 0
+    if len(full) <= start or not isinstance(full[start], str):
+        return {"path": render_path(path)}
+    domain = full[start].split(" ", 1)[0]
+    item = start + 1
+    # A named directory supplies the key in the mount prefix.
+    if domain == "script" and len(full) > item and isinstance(full[item], str) and len(prefix) <= item + 1:
+        return {"entry_id": full[item], "path": render_path(full[item + 1 :])}
+    if len(full) > item and isinstance(full[item], int):
+        item += 1
+    node = tree
+    for i, part in enumerate(path):
+        if isinstance(node, dict):
+            entry_id = node.get("unique_id") if domain == "template" else None
+            if domain == "automation" and len(prefix) + i == item:
+                entry_id = node.get("id")
+            if isinstance(entry_id, str | int) and not isinstance(entry_id, bool) and str(entry_id):
+                return {"entry_id": str(entry_id), "path": render_path(path[i:])}
+        node = node[part]
+    return {"path": render_path(path)}
+
+
+def _include_chains(files: list[tuple[str, Path, Any]], mounts: list[Visit]) -> dict[str, list[list[dict[str, str]]]]:
+    """Each parent precedes its children in the walk. Resolve ids before replacement can edit them."""
+    by_real = {str(real): (location, data) for location, real, data in files}
+    parents: dict[tuple[str, tuple[Hop, ...]], tuple[Visit, list[dict[str, str]]]] = {}
+    chains: dict[str, list[list[dict[str, str]]]] = {}
+    for visit in mounts:
+        if visit.real not in by_real:  # unread, recorded in skipped
+            continue
+        location, _ = by_real[visit.real]
+        steps: list[dict[str, str]] = []
+        if visit.via:
+            parent, path = visit.via[-1]
+            source, previous = parents[parent, visit.via[:-1]]
+            name, tree = by_real[parent]
+            steps = [*previous, {"file": name, **_include_site(tree, source.prefix, path)}]
+        parents[visit.real, visit.via] = visit, steps
+        chains.setdefault(location, []).append([*steps, {"file": location}])
+    return chains
+
+
 class ReplaceWriteError(Exception):
     """An applied replace could not write a file; ``reason`` names it and the files already rewritten.
 
@@ -571,7 +633,7 @@ def replace_yaml_literal(
     re-indents and re-folds the whole file. Each of that file's changes then
     carries ``reformatted: True``, so the caller is told.
 
-    Returns ``[{location, path, before, after}]`` for every rewritten leaf, plus
+    Returns ``[{location, path, before, after, include_chains}]`` for every rewritten leaf, plus
     ``reformatted`` on those whose file was re-serialized. When ``dry_run`` is
     true the report is identical, ``reformatted`` included, but no file is
     written. Each rewritten file is backed up (see :mod:`companion.backups`)
@@ -594,10 +656,10 @@ def replace_yaml_literal(
     splice_yaml.preserve_quotes = True
     changes: list[dict[str, Any]] = []
     writes: list[tuple[str, Path, Any, str | None]] = []
-    # The scan's walk (D-28): a missing, denied (secrets.yaml) or circular file is
-    # skipped and recorded, never written. Rewriting the tree before the walk
-    # resumes is safe: it reads the file's includes from the tree afterwards.
-    for rel, abs_path, data in iter_config_trees(base_path, entry_file, skipped=skipped, on_read=on_read):
+    mounts: list[Visit] = []
+    files = list(iter_config_trees(base_path, entry_file, skipped=skipped, on_read=on_read, mounts=mounts))
+    chains = _include_chains(files, mounts)
+    for rel, abs_path, data in files:
         location = rel
         match_paths = _replace_tree(data, pattern, replacement)
         if match_paths:
@@ -617,6 +679,7 @@ def replace_yaml_literal(
                         "path": render_path(match_path),
                         "before": target,
                         "after": replacement,
+                        "include_chains": chains[location],
                         **write_fields(spliced is not None),
                     }
                 )
